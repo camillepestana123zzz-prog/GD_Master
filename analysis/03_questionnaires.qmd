@@ -1,0 +1,1017 @@
+---
+title: "Questionnaire Analysis"
+format: docx
+editor: visual
+---
+
+# 1. Data Preparation
+
+## 1.1 Import data
+
+```{r}
+
+library(tidyverse)
+library(brms)
+
+# Only load a trusted local configuration. See the repository README.
+config_path <- path.expand(Sys.getenv("GD_CONFIG", unset = "~/GD_private.R"))
+if (!file.exists(config_path)) {
+  stop("Private study configuration missing. See README.md for setup.")
+}
+source(config_path, local = TRUE)
+stopifnot(dir.exists(analysis_dir))
+
+files <- list.files(
+  study_dir,
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+survey_file <- function(i) {
+  matches <- files[grepl(survey_patterns[[i]], files) & grepl("[.]csv$", files, ignore.case = TRUE)]
+  if (length(matches) != 1L) stop("Expected one survey CSV for session ", i)
+  matches[[1]]
+}
+
+# The first export contains two metadata rows after the header.
+D_s1 <- read_csv(
+  survey_file(1),
+  col_types = cols(.default = col_character())
+) %>%
+  slice(-c(1, 2))
+
+D_s2 <- read_delim(survey_file(2), delim = ";")
+D_s3 <- read_delim(survey_file(3), delim = ";")
+```
+
+## 1.2 Standardize Participant IDs
+
+```{r}
+standardize_id <- function(x) {
+  x <- str_to_upper(str_trim(x))
+  number <- str_match(x, "^P([0-9]+)$")[, 2]
+  sprintf("P%02d", as.integer(number))
+}
+
+D_s1 <- D_s1 %>%
+  mutate(
+    participant_id = standardize_id(Participant_Number),
+    session = 1
+  )
+
+D_s2 <- D_s2 %>%
+  mutate(
+    participant_id = standardize_id(V1),
+    session = 2
+  )
+
+D_s3 <- D_s3 %>%
+  mutate(
+    participant_id = standardize_id(V1),
+    session = 3
+  )
+```
+
+## 1.3 Data Cleaning
+
+```{r}
+D_s1 <- D_s1 %>%
+  filter(
+    participant_id %in% D_participants$participant_id,
+    Finished == "1"
+  )
+
+D_s2 <- D_s2 %>%
+  filter(
+    participant_id %in% D_participants$participant_id
+  )
+
+D_s3 <- D_s3 %>%
+  filter(
+    participant_id %in% D_participants$participant_id
+  )
+```
+
+```{r}
+bind_rows(
+  D_s1 %>% select(participant_id, session),
+  D_s2 %>% select(participant_id, session),
+  D_s3 %>% select(participant_id, session)
+) %>%
+  group_by(session) %>%
+  summarise(
+    responses = n(),
+    participants = n_distinct(participant_id),
+    duplicates = n() - n_distinct(participant_id)
+  )
+```
+
+## 1.4 Standardization of Questionnaire Variables
+
+```{r}
+question_names <- c(
+  BT1_fatigue_1 = "V3_1",
+  BT1_OQ        = "V4",
+  AT1_fatigue_1 = "V6_1",
+  AT1_OQ        = "V7",
+  BT2_fatigue_1 = "V9_1",
+  BT2_OQ        = "V10",
+  AT2_fatigue_1 = "V12_1",
+  AT2_OQ        = "V13",
+  BT3_fatigue_1 = "V15_1",
+  BT3_OQ        = "V16",
+  AT3_fatigue_1 = "V18_1",
+  AT3_OQ        = "V19",
+  BT4_fatigue_1 = "V21_1",
+  BT4_OQ        = "V22",
+  AT4_fatigue_1 = "V24_1",
+  AT4_OQ        = "V25"
+)
+
+D_s2 <- D_s2 %>%
+  rename(all_of(question_names))
+
+D_s3 <- D_s3 %>%
+  rename(all_of(question_names))
+```
+
+## 1.5 Combining Questionnaire Data
+
+```{r}
+D_questionnaire <- bind_rows(
+  D_s1 %>%
+    select(participant_id, session, all_of(names(question_names))) %>%
+    mutate(across(everything(), as.character)),
+
+  D_s2 %>%
+    select(participant_id, session, all_of(names(question_names))) %>%
+    mutate(across(everything(), as.character)),
+
+  D_s3 %>%
+    select(participant_id, session, all_of(names(question_names))) %>%
+    mutate(across(everything(), as.character))
+) %>%
+  mutate(session = as.integer(session)) %>%
+  arrange(participant_id, session)
+
+dim(D_questionnaire)
+```
+
+## 1.6 Restructuring Data into Long Format
+
+```{r}
+D_questionnaire_long <- D_questionnaire %>%
+  pivot_longer(
+    cols = -c(participant_id, session),
+    names_to = c("moment", "trial", ".value"),
+    names_pattern = "([BA])T([1-4])_(fatigue_1|OQ)"
+  ) %>%
+  rename(
+    fatigue = fatigue_1,
+    open_response = OQ
+  ) %>%
+  mutate(
+    trial = as.integer(trial),
+    trial_order = (session - 1) * 4 + trial,
+    moment = recode(moment, "B" = "Before", "A" = "After"),
+    moment = factor(moment, levels = c("Before", "After")),
+    fatigue = as.integer(fatigue),
+    open_response = str_trim(open_response)
+  ) %>%
+  arrange(participant_id, trial_order, moment)
+
+head(D_questionnaire_long)
+```
+
+## 1.7 Data Quality Check
+
+```{r}
+D_questionnaire_long %>%
+  summarise(
+    participants = n_distinct(participant_id),
+    sessions = n_distinct(participant_id, session),
+    trials = n_distinct(participant_id, trial_order),
+    observations = n(),
+    missing_fatigue = sum(is.na(fatigue)),
+    invalid_fatigue = sum(!is.na(fatigue) & !fatigue %in% 1:5),
+    missing_open_response = sum(is.na(open_response) | open_response == ""),
+    duplicates = n() - n_distinct(participant_id, trial_order, moment)
+  ) %>%
+  knitr::kable()
+```
+
+## 1.8 Preparation of Participant Characteristics
+
+```{r}
+D_demographics <- D_s1 %>%
+  transmute(
+    participant_id,
+    age = as.numeric(Age),
+
+    gender = recode(
+      Gender,
+      "1" = "Male",
+      "2" = "Female"
+    ),
+
+    nationality = recode(
+      Nationality,
+      "1" = "Dutch",
+      "2" = "German",
+      "3" = "Other"
+    ),
+
+    education = recode(
+      Level_Education,
+      "2" = "Upper secondary education",
+      "3" = "Bachelor's degree",
+      "4" = "Master's degree"
+    ),
+
+    adhd = recode(
+      ADHD,
+      "1" = "Yes",
+      "2" = "No"
+    ),
+
+    motion_sickness = recode(
+      Motion_sickness,
+      "1" = "Never",
+      "2" = "Rarely",
+      "3" = "Sometimes",
+      "4" = "Often",
+      "5" = "Very often"
+    ),
+
+    video_game_experience = recode(
+      Racing_game,
+      "1" = "Yes",
+      "2" = "No"
+    ),
+
+    video_game_frequency = recode(
+      Frequency_game,
+      "1" = "Never",
+      "2" = "Less than once a month",
+      "3" = "One to three times per month",
+      "4" = "One to three times per week",
+      "5" = "Four or more times per week"
+    ),
+
+    simulator_experience = recode(
+      Driving_simulator,
+      "1" = "Yes",
+      "2" = "No"
+    ),
+
+    driving_license = recode(
+      Driver_license,
+      "1" = "Yes",
+      "2" = "No"
+    ),
+
+    driving_lessons = recode(
+      Drving_Lessons,
+      "1" = "Real car",
+      "2" = "Simulator",
+      "3" = "Both",
+      "4" = "No"
+    ),
+
+    completed_driving_lessons = as.numeric(DL_car),
+
+    driving_days_per_week = as.numeric(Days_week),
+
+    driving_experience_months = case_when(
+      How_long == "1" ~ as.numeric(How_long_1_TEXT),
+      How_long == "2" ~ as.numeric(How_long_2_TEXT) * 12
+    ),
+
+    bicycle = str_detect(Other_vehicles, "(^|,)1(,|$)"),
+    fat_bike = str_detect(Other_vehicles, "(^|,)2(,|$)"),
+    motorcycle = str_detect(Other_vehicles, "(^|,)3(,|$)"),
+    moped = str_detect(Other_vehicles, "(^|,)4(,|$)")
+  ) %>%
+  arrange(participant_id)
+
+dim(D_demographics)
+```
+
+# 2. Participant Characteristics
+
+## 2.1 Age
+
+```{r}
+D_demographics %>%
+  summarise(
+    n = n(),
+    mean_age = mean(age, na.rm = TRUE),
+    sd_age = sd(age, na.rm = TRUE),
+    min_age = min(age, na.rm = TRUE),
+    max_age = max(age, na.rm = TRUE)
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+## 2.2 Nationality
+
+```{r}
+D_demographics <- D_demographics %>%
+  left_join(
+    D_s1 %>%
+      select(participant_id, Nationality_3_TEXT),
+    by = "participant_id"
+  ) %>%
+  mutate(
+    nationality = if_else(
+      nationality == "Other",
+      str_to_title(str_trim(Nationality_3_TEXT)),
+      nationality
+    )
+  ) %>%
+  select(-Nationality_3_TEXT)
+
+D_demographics %>%
+  count(nationality, sort = TRUE) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  knitr::kable(digits = 1)
+```
+
+## 2.3 Educational Background
+
+```{r}
+D_demographics %>%
+  count(education, sort = TRUE) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  knitr::kable(digits = 1)
+```
+
+## 2.4 Previous Driving Experience
+
+```{r}
+D_demographics %>%
+  filter(driving_license == "Yes") %>%
+  select(
+    participant_id,
+    driving_experience_months,
+    driving_days_per_week
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+D_demographics %>%
+  filter(driving_license == "No") %>%
+  select(
+    participant_id,
+    driving_lessons,
+    completed_driving_lessons
+  ) %>%
+  knitr::kable()
+```
+
+## 2.5 Other Participant Characteristics
+
+```{r}
+D_demographics %>%
+  select(
+    adhd,
+    motion_sickness,
+    video_game_experience,
+    video_game_frequency
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "characteristic",
+    values_to = "category"
+  ) %>%
+  filter(!is.na(category), category != "") %>%
+  count(characteristic, category) %>%
+  group_by(characteristic) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  knitr::kable(digits = 1)
+```
+
+## 2.6 Experience With Other Vehicles
+
+```{r}
+D_demographics %>%
+  select(bicycle, fat_bike, motorcycle, moped) %>%
+  pivot_longer(
+    everything(),
+    names_to = "vehicle",
+    values_to = "experience"
+  ) %>%
+  group_by(vehicle) %>%
+  summarise(
+    n = sum(experience, na.rm = TRUE),
+    percentage = 100 * mean(experience, na.rm = TRUE)
+  ) %>%
+  knitr::kable(digits = 1)
+```
+
+# 3. Mental Fatigue
+
+## 3.1 Distribution of Fatigue Ratings
+
+```{r}
+D_questionnaire_long %>%
+  count(moment, fatigue) %>%
+  group_by(moment) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  knitr::kable(digits = 1)
+```
+
+## 3.2 Individual Fatigue Trajectories
+
+```{r}
+
+#| label: fig-fatigue-trajectories-apa
+#| fig-width: 7
+#| fig-height: 6
+#| warning: false
+#| message: false
+
+G_figure12 <- ggplot(
+  D_questionnaire_long,
+  aes(
+    x = trial_order,
+    y = fatigue,
+    colour = moment,
+    shape = moment,
+    linetype = moment,
+    group = interaction(moment, session)
+  )
+) +
+
+  geom_vline(
+    xintercept = c(4.5, 8.5),
+    linetype = "dashed",
+    colour = "grey70",
+    linewidth = 0.4
+  ) +
+
+  geom_line(
+    linewidth = 0.6
+  ) +
+
+  geom_point(
+    size = 2,
+    position = position_dodge(width = 0.2)
+  ) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 4,
+    scales = "fixed"
+  ) +
+
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+
+  scale_y_continuous(
+    breaks = 1:5,
+    limits = c(0.8, 5.2)
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Before" = "#0072B2",
+      "After" = "#D55E00"
+    )
+  ) +
+
+  scale_shape_manual(
+    values = c(
+      "Before" = 1,
+      "After" = 16
+    )
+  ) +
+
+  scale_linetype_manual(
+    values = c(
+      "Before" = "solid",
+      "After" = "dashed"
+    )
+  ) +
+
+  labs(
+    x = "Trial",
+    y = "Mental fatigue (F-ISA)",
+    colour = NULL,
+    shape = NULL,
+    linetype = NULL
+  ) +
+
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+
+  theme(
+    legend.position = "bottom",
+
+    legend.text = element_text(
+      size = 10
+    ),
+
+    strip.background = element_blank(),
+
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+
+    axis.title = element_text(
+      size = 11
+    ),
+
+    panel.spacing = grid::unit(
+      0.8, "lines"
+    ),
+
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure12)
+
+```
+
+## 3.3 Changes in Fatigue Within Trials
+
+```{r}
+D_fatigue_change <- D_questionnaire_long %>%
+  select(
+    participant_id, session, trial,
+    trial_order, moment, fatigue
+  ) %>%
+  pivot_wider(
+    names_from = moment,
+    values_from = fatigue
+  ) %>%
+  mutate(
+    change = case_when(
+      After > Before ~ "Increased",
+      After < Before ~ "Decreased",
+      After == Before ~ "Unchanged"
+    )
+  )
+```
+
+```{r}
+#Overall Changes
+D_fatigue_change %>%
+  count(change) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  knitr::kable(digits = 1)
+```
+
+```{r}
+#Individual Differences
+D_fatigue_change %>%
+  count(participant_id, change) %>%
+  group_by(participant_id) %>%
+  mutate(percentage = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  knitr::kable(digits = 1)
+```
+
+```{r}
+# Examine the magnitude of change in fatigue
+
+D_fatigue_magnitude <- D_fatigue_change %>%
+  mutate(
+    category_change = After - Before
+  ) %>%
+  count(category_change) %>%
+  complete(
+    category_change = -4:4,
+    fill = list(n = 0)
+  ) %>%
+  mutate(
+    percentage = 100 * n / sum(n)
+  ) %>%
+  arrange(category_change)
+
+D_fatigue_magnitude %>%
+  knitr::kable(digits = 1)
+```
+
+## 3.4 Development of Mental Fatigue Within Sessions
+
+### 3.4.1 Descriptive Statistics
+
+```{r}
+D_questionnaire_long %>%
+  group_by(session, trial, moment) %>%
+  summarise(
+    n = n(),
+    median_fatigue = median(fatigue),
+    IQR_fatigue = IQR(fatigue),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+### 3.4.2 Fatigue Development Across Trials
+
+```{r}
+#| fig-width: 10
+#| fig-height: 5
+
+ggplot(
+  D_questionnaire_long,
+  aes(
+    x = factor(trial),
+    y = fatigue,
+    fill = moment
+  )
+) +
+  geom_boxplot(width = 0.6) +
+  facet_wrap(~ session, labeller = label_both) +
+  scale_y_continuous(breaks = 1:5) +
+  scale_fill_manual(
+    values = c("Before" = "#0072B2", "After" = "#D55E00")
+  ) +
+  labs(
+    x = "Trial within session",
+    y = "Mental fatigue (F-ISA)",
+    fill = "Measurement"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## 3.5 Ordinal Multilevel Regression
+
+```{r}
+#| eval: false
+
+D_fatigue_model <- D_questionnaire_long %>%
+  mutate(
+    fatigue = ordered(fatigue, levels = 1:5),
+    session = factor(session),
+    trial_c = trial - 1
+  )
+
+M_fatigue <- brm(
+  fatigue ~ trial_c + session + moment +
+    (1 | participant_id) +
+    (1 | participant_id:session),
+  data = D_fatigue_model,
+  family = cumulative("logit"),
+  prior = c(
+    prior(normal(0, 1), class = "b"),
+    prior(exponential(1), class = "sd")
+  ),
+  chains = 4,
+  cores = 4,
+  iter = 2000,
+  seed = 123
+)
+if (!file.exists(model_path)) saveRDS(M_fatigue, model_path)
+```
+
+```{r}
+if (!file.exists(model_path)) stop("Run the model chunk in section 3.5 once to save the fit.")
+M_fatigue <- readRDS(model_path)
+```
+
+```{r}
+summary(M_fatigue)
+```
+
+## 3.6 Model Diagnostics
+
+### 3.6.1 Divergent Transitions
+
+```{r}
+nuts_params(M_fatigue) %>%
+  filter(Parameter == "divergent__") %>%
+  summarise(divergences = sum(Value))
+```
+
+### 3.6.2 Posterior Predictive Check
+
+```{r}
+pp_check(
+  M_fatigue,
+  type = "bars",
+  ndraws = 100
+)
+```
+
+### 3.6.3 Posterior Predictive Check Across Trials
+
+```{r}
+pp_check(
+  M_fatigue,
+  type = "bars_grouped",
+  group = "trial_c",
+  ndraws = 100
+)
+```
+
+## 3.7 Posterior Estimates
+
+```{r}
+fixef(M_fatigue) %>%
+  as.data.frame() %>%
+  rownames_to_column("parameter") %>%
+  filter(!str_detect(parameter, "Intercept")) %>%
+  transmute(
+    parameter,
+    odds_ratio = exp(Estimate),
+    lower_CI = exp(Q2.5),
+    upper_CI = exp(Q97.5)
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+## 3.8 Visualization of Posterior Estimates
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+D_fatigue_estimates <- fixef(M_fatigue) %>%
+  as.data.frame() %>%
+  rownames_to_column("parameter") %>%
+  filter(!str_detect(parameter, "Intercept")) %>%
+  mutate(
+    odds_ratio = exp(Estimate),
+    lower_CI = exp(Q2.5),
+    upper_CI = exp(Q97.5),
+    parameter = recode(
+      parameter,
+      "trial_c" = "Trial within session",
+      "session2" = "Session 2 vs. Session 1",
+      "session3" = "Session 3 vs. Session 1",
+      "momentAfter" = "After vs. before driving"
+    )
+  )
+
+ggplot(
+  D_fatigue_estimates,
+  aes(x = odds_ratio, y = parameter)
+) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    colour = "grey50"
+  ) +
+  geom_errorbar(
+    aes(xmin = lower_CI, xmax = upper_CI),
+    orientation = "y",
+    width = 0.15
+  ) +
+  geom_point(size = 3, colour = "#0072B2") +
+  scale_x_log10() +
+  labs(
+    x = "Odds ratio (95% credible interval)",
+    y = NULL
+  ) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+
+# 4. Mental Fatigue and Driving Performance
+
+## 4.1 Data Preparation
+
+```{r}
+#| label: combine-fatigue-performance
+
+D_driving_performance <- readRDS(
+  file.path(output_dir, "Driving_Performance.rds")
+)
+
+D_fatigue_performance <- D_questionnaire_long %>%
+  filter(moment == "Before") %>%
+  select(
+    participant_id,
+    session,
+    trial,
+    trial_order,
+    fatigue
+  ) %>%
+  inner_join(
+    D_driving_performance,
+    by = c("participant_id", "trial_order"),
+    relationship = "one-to-one"
+  )
+
+# Check available observations
+
+D_fatigue_performance %>%
+  group_by(participant_id) %>%
+  summarise(
+    trials = n(),
+    fatigue_categories = n_distinct(fatigue),
+    minimum_fatigue = min(fatigue),
+    maximum_fatigue = max(fatigue),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+#| label: fatigue-driving-performance
+#| fig-width: 10
+#| fig-height: 7
+
+D_fatigue_performance_long <- D_fatigue_performance %>%
+  mutate(
+    fatigue = factor(fatigue, levels = 1:5),
+    proportion_response = proportion_response * 100
+  ) %>%
+  pivot_longer(
+    cols = c(
+      response_delay,
+      peak_deceleration,
+      deceleration_variance,
+      proportion_response
+    ),
+    names_to = "indicator",
+    values_to = "value"
+  ) %>%
+  filter(is.finite(value))
+
+# Measurement labels
+
+indicator_labels <- c(
+  response_delay = "Relative response delay (%)",
+  peak_deceleration = "Strongest deceleration (m/s²)",
+  deceleration_variance = "Deceleration variance (m²/s⁴)",
+  proportion_response = "Sustained deceleration (%)"
+)
+
+# Explore individual relationships
+
+for (m in names(indicator_labels)) {
+
+  G <- ggplot(
+    D_fatigue_performance_long %>%
+      filter(indicator == m),
+    aes(x = fatigue, y = value)
+  ) +
+    geom_point(
+      position = position_jitter(
+        width = 0.10,
+        height = 0,
+        seed = 123
+      ),
+      alpha = 0.65,
+      size = 2,
+      colour = "#0072B2"
+    ) +
+    stat_summary(
+      fun = median,
+      geom = "point",
+      shape = 18,
+      size = 3,
+      colour = "black"
+    ) +
+    facet_wrap(
+      ~ participant_id,
+      ncol = 4
+    ) +
+    scale_x_discrete(drop = FALSE) +
+    labs(
+      x = "Mental fatigue before driving (F-ISA)",
+      y = indicator_labels[[m]]
+    ) +
+    theme_classic(base_size = 11) +
+    theme(
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold"),
+      panel.spacing = grid::unit(1, "lines"),
+      panel.grid.major.y = element_line(
+        colour = "grey90"
+      )
+    )
+
+  print(G)
+}
+```
+
+```{r}
+#| label: fatigue-change-driving-performance
+#| fig-width: 9
+#| fig-height: 6
+
+D_fatigue_change_performance <- D_fatigue_performance %>%
+  rename(fatigue_before = fatigue) %>%
+  inner_join(
+    D_questionnaire_long %>%
+      filter(moment == "After") %>%
+      select(
+        participant_id,
+        trial_order,
+        fatigue_after = fatigue
+      ),
+    by = c("participant_id", "trial_order"),
+    relationship = "one-to-one"
+  ) %>%
+  mutate(
+    fatigue_change = case_when(
+      fatigue_after > fatigue_before ~ "Increased",
+      fatigue_after < fatigue_before ~ "Decreased",
+      TRUE ~ "Unchanged"
+    ),
+    fatigue_change = factor(
+      fatigue_change,
+      levels = c("Decreased", "Unchanged", "Increased")
+    )
+  )
+
+# Check available trials
+
+D_fatigue_change_performance %>%
+  count(fatigue_change) %>%
+  knitr::kable()
+
+# Prepare driving measurements
+
+D_fatigue_change_long <- D_fatigue_change_performance %>%
+  mutate(
+    proportion_response = proportion_response * 100
+  ) %>%
+  pivot_longer(
+    cols = c(
+      response_delay,
+      peak_deceleration,
+      deceleration_variance,
+      proportion_response
+    ),
+    names_to = "indicator",
+    values_to = "value"
+  ) %>%
+  filter(is.finite(value)) %>%
+  mutate(
+    indicator = factor(
+      indicator,
+      levels = names(indicator_labels),
+      labels = unname(indicator_labels)
+    )
+  )
+
+# Summarise measurements per participant
+
+D_fatigue_change_summary <- D_fatigue_change_long %>%
+  group_by(
+    participant_id,
+    fatigue_change,
+    indicator
+  ) %>%
+  summarise(
+    median_value = median(value),
+    trials = n(),
+    .groups = "drop"
+  )
+
+# Visualise individual differences
+
+ggplot(
+  D_fatigue_change_summary,
+  aes(
+    x = fatigue_change,
+    y = median_value,
+    colour = participant_id,
+    group = participant_id
+  )
+) +
+  geom_line(alpha = 0.6, linewidth = 0.6) +
+  geom_point(size = 2.5) +
+  facet_wrap(
+    ~ indicator,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_x_discrete(drop = FALSE) +
+  labs(
+    x = "Change in mental fatigue during the trial",
+    y = NULL,
+    colour = "Participant"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold"),
+    panel.grid.major.y = element_line(
+      colour = "grey90"
+    )
+  )
+```
