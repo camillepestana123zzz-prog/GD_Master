@@ -1,0 +1,27 @@
+# Track only documentation, Quarto source and project settings.
+# Check every file for identifiers before using GitHub's web uploader.
+*
+!*/
+!.gitignore
+!*.md
+!*.qmd
+!*.Rproj
+!_quarto.yml
+
+# Local material, even if it includes source documents
+private/
+data/
+raw/
+outputs/
+results/
+figures/
+reports/
+*_files/
+*_cache/
+.Rproj.user/
+.quarto/
+GD_private.*
+.Renviron
+.Rhistory
+.RData
+.DS_Store
