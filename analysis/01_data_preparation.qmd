@@ -1,0 +1,1838 @@
+---
+title: "Standardised Data Preparation"
+format:
+  docx:
+    toc: true
+    toc-depth: 3
+editor: visual
+---
+
+## 1. Aim and Data Structure
+
+How can repeated observations of driving behaviour be used to examine the acquisition of hazard anticipation skills?
+
+## Data structure and observational units
+
+The simulator data contain consecutive measurements of vehicle motion, whereas the coded event data contain individual hazard occurrences. One simulator sample is therefore not equivalent to one hazard encounter. To examine how the participant drives during each hazard, we need to match the coded events with the corresponding simulator measurements.
+
+- Live feed videos record data in the following format "0:00:000"
+
+- Simulator sample files (i.e., speed, steer, etc) are recorded in clock time. The simulator records samples at approximately 10 Hz since there are approximately 10 samples per second.
+
+  - Speed variable in the files refers to velocity (m/s)
+
+Schmettow (2021, Section 2.2.8) explains the one-row-per-observation rule (ORPO) for structuring repeated-measures data. Therefore I organized the hazard-level dataset so that each row represents one coded hazard. Each of the hazards are identified by its session (i.e., 1, 2, 3), trial (i.e., 1, 2, 3, 4), lesson part (i.e., A, B), and a unique hazard identifier.
+
+## 2. Packages and Participant Information
+
+```{r}
+library(tidyverse)
+
+# Only load a trusted local configuration. See the repository README.
+config_path <- path.expand(Sys.getenv("GD_CONFIG", unset = "~/GD_private.R"))
+if (!file.exists(config_path)) {
+  stop("Private study configuration missing. See README.md for setup.")
+}
+source(config_path, local = TRUE)
+stopifnot(dir.exists(analysis_dir))
+
+# Participant information
+
+# The local roster records completed sessions and trials.
+stopifnot(!anyDuplicated(D_participants$participant_id))
+
+# Identify participant folders
+
+D_folders <- tibble(
+  participant_dir = list.dirs(
+    analysis_dir,
+    recursive = TRUE,
+    full.names = TRUE
+  )
+) %>%
+  mutate(
+    participant_id = basename(participant_dir),
+    parent_folder = str_trim(
+      basename(dirname(participant_dir))
+    )
+  ) %>%
+  filter(
+    participant_id %in% D_participants$participant_id,
+    parent_folder == paste0(participant_id, "_Analysis")
+  ) %>%
+  select(participant_id, participant_dir)
+
+stopifnot(!anyDuplicated(D_folders$participant_id))
+
+# Assign file paths
+
+D_participants <- D_participants %>%
+  left_join(D_folders, by = "participant_id") %>%
+  mutate(
+    events_file = file.path(
+      participant_dir,
+      paste0("Coded_Events(", participant_id, ").csv")
+    ),
+    sim_dir = file.path(
+      participant_dir, "Simulator"
+    ),
+    events_available = file.exists(events_file),
+    simulator_available = dir.exists(sim_dir)
+  )
+
+# Verify data availability
+
+D_participants %>%
+  select(
+    participant_id,
+    trials_completed,
+    events_available,
+    simulator_available
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+#| message: false
+
+# Verify file availability
+
+stopifnot(
+  nrow(D_participants) == 13,
+  all(D_participants$events_available),
+  all(D_participants$simulator_available)
+)
+
+# Function to import and standardise coded events
+
+read_events <- function(path, id) {
+
+  D <- read_delim(
+    path,
+    delim = NULL,
+    col_types = cols(.default = col_character()),
+    show_col_types = FALSE
+  ) %>%
+    rename_with(str_squish) %>%
+    rename(any_of(c(
+      CourseID = "Course ID",
+      Replay_Time = "Replay time",
+      Replay_Time_Hazard = "Hazard",
+      Time_Seconds = "Time seconds",
+      Event_Code = "Event code",
+      Collided = "...11",
+      Finished = "...12"
+    )))
+
+  # Add optional columns if absent
+
+  for (column in c("Collided", "Finished")) {
+    if (!column %in% names(D)) {
+      D[[column]] <- NA_character_
+    }
+  }
+
+  D %>%
+    mutate(
+      across(everything(), str_trim),
+      participant_id = id
+    )
+}
+
+# Import all participants
+
+D_events_raw <- map2_dfr(
+  D_participants$events_file,
+  D_participants$participant_id,
+  read_events
+)
+
+# Remove empty rows and convert identifiers
+
+D_events <- D_events_raw %>%
+  filter(
+    if_any(
+      c(Participant, Session, Trial,
+        Replay_Time, Replay_Time_Hazard, Event_Code),
+      ~ !is.na(.x) & .x != ""
+    )
+  ) %>%
+  mutate(
+    Participant = as.integer(
+      str_remove(str_to_upper(Participant), "^P")
+    ),
+    Session = as.integer(Session),
+    Trial = as.integer(Trial)
+  ) %>%
+  left_join(
+    D_participants %>%
+      select(participant_id, sessions_completed),
+    by = "participant_id"
+  )
+
+# Verify participant and trial identifiers
+
+stopifnot(
+  all(D_events$Participant ==
+        as.integer(str_remove(
+          D_events$participant_id, "^P"
+        ))),
+  all(D_events$Session >= 1),
+  all(D_events$Session <= D_events$sessions_completed),
+  all(D_events$Trial %in% 1:4),
+  all(D_events$SessionID %in% c(lesson_a, lesson_b))
+)
+
+# Summarise available coded events
+
+D_events %>%
+  group_by(participant_id) %>%
+  summarise(
+    coded_hazards = n(),
+    observed_sessions = n_distinct(Session),
+    observed_trials = n_distinct(Session, Trial),
+    hazard_categories = n_distinct(Event_Code),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Check lesson coverage for all participants
+
+D_lesson_coverage <- expand_grid(
+  participant_id = D_participants$participant_id,
+  Session = 1:3,
+  Trial = 1:4,
+  lesson_part = c("A", "B")
+) %>%
+  left_join(
+    D_participants %>%
+      select(participant_id, trials_completed),
+    by = "participant_id"
+  ) %>%
+  left_join(
+    D_events %>%
+      mutate(
+        lesson_part = if_else(
+          SessionID == lesson_a, "A", "B"
+        )
+      ) %>%
+      count(
+        participant_id, Session, Trial,
+        lesson_part,
+        name = "coded_hazards"
+      ),
+    by = c(
+      "participant_id", "Session",
+      "Trial", "lesson_part"
+    )
+  ) %>%
+  mutate(
+    trial_order = (Session - 1) * 4 + Trial,
+
+    trial_completed = trial_order <= trials_completed,
+
+    coverage_status = case_when(
+      !trial_completed ~ "Trial not completed",
+      !is.na(coded_hazards) ~ "Coded events available",
+      TRUE ~ "Completed, no coded events available"
+    )
+  )
+
+D_lesson_coverage %>%
+  count(participant_id, coverage_status) %>%
+  pivot_wider(
+    names_from = coverage_status,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Convert replay time to seconds
+
+replay_to_seconds <- function(x) {
+
+  valid <- str_detect(
+    x, "^\\d+:[0-5]?\\d:\\d{3}$"
+  )
+
+  parts <- str_split_fixed(x, ":", 3)
+
+  seconds <- suppressWarnings(
+    as.numeric(parts[, 1]) * 60 +
+      as.numeric(parts[, 2]) +
+      as.numeric(parts[, 3]) / 1000
+  )
+
+  if_else(
+    coalesce(valid, FALSE),
+    seconds,
+    NA_real_
+  )
+}
+
+# Hazard timestamps
+
+D_events <- D_events %>%
+  group_by(participant_id) %>%
+  mutate(
+    hazard_id = row_number()
+  ) %>%
+  ungroup() %>%
+  mutate(
+    visible_s = replay_to_seconds(Replay_Time),
+    encounter_s = replay_to_seconds(Replay_Time_Hazard),
+    duration_s = encounter_s - visible_s,
+
+    trial_order = (Session - 1) * 4 + Trial,
+
+    lesson_part = if_else(
+      SessionID == lesson_a, "A", "B"
+    )
+  )
+
+# Check hazard timestamps
+
+D_events %>%
+  group_by(participant_id) %>%
+  summarise(
+    coded_hazards = n(),
+
+    missing_visibility = sum(is.na(visible_s)),
+
+    missing_encounter = sum(is.na(encounter_s)),
+
+    invalid_intervals = sum(
+      duration_s <= 0, na.rm = TRUE
+    ),
+
+    minimum_duration = min(
+      duration_s, na.rm = TRUE
+    ),
+
+    median_duration = median(
+      duration_s, na.rm = TRUE
+    ),
+
+    maximum_duration = max(
+      duration_s, na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+## 4. Importing Simulator Data
+
+```{r}
+# Verify hazard timestamps
+
+stopifnot(
+  !anyNA(D_events$visible_s),
+  !anyNA(D_events$encounter_s),
+  all(D_events$duration_s > 0)
+)
+
+# Identify simulator recordings for all participants
+
+D_sim_files <- D_participants %>%
+  select(
+    participant_id,
+    sessions_completed,
+    sim_dir
+  ) %>%
+  mutate(
+    source_path = map(
+      sim_dir,
+      ~ list.files(
+        .x,
+        pattern = "DrivesimSamples.*\\.csv$",
+        full.names = TRUE
+      )
+    )
+  ) %>%
+  unnest(source_path) %>%
+  mutate(
+    source_file = basename(source_path),
+
+    participant_file = str_extract(
+      source_file, "^P\\d+"
+    ),
+
+    Session = as.integer(
+      str_match(source_file, "_S(\\d+)_")[, 2]
+    ),
+
+    Trial = as.integer(
+      str_match(source_file, "_\\s*T(\\d+)_")[, 2]
+    ),
+
+    file_part = str_match(
+      source_file, "_\\s*T\\d+_([AB])_"
+    )[, 2]
+  )
+
+# Validate file identifiers
+
+stopifnot(
+  nrow(D_sim_files) > 0,
+  !anyDuplicated(D_sim_files$source_path),
+  all(D_sim_files$participant_file ==
+        D_sim_files$participant_id),
+  all(D_sim_files$Session >= 1),
+  all(D_sim_files$Session <=
+        D_sim_files$sessions_completed),
+  all(D_sim_files$Trial %in% 1:4)
+)
+
+# Simulator file availability
+
+D_sim_files %>%
+  group_by(participant_id) %>%
+  summarise(
+    simulator_files = n(),
+    observed_sessions = n_distinct(Session),
+    observed_trials = n_distinct(Session, Trial),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+#| message: false
+
+# Import all simulator recordings
+
+D_sim_all <- D_sim_files$source_path %>%
+  set_names() %>%
+  map_dfr(
+    ~ read_csv(
+      .x,
+      col_types = cols(.default = col_character()),
+      show_col_types = FALSE
+    ),
+    .id = "source_path"
+  ) %>%
+  left_join(
+    D_sim_files %>%
+      select(
+        source_path,
+        source_file,
+        participant_id,
+        Session,
+        Trial,
+        file_part
+      ),
+    by = "source_path"
+  )
+
+# Convert simulator measurements
+
+D_sim_all <- D_sim_all %>%
+  mutate(
+    speed = as.numeric(speed),
+
+    steer = as.numeric(steer),
+
+    `steer-speed` = as.numeric(`steer-speed`),
+
+    speed_kmh = speed * 3.6,
+
+    clock_s = as.numeric(
+      str_match(`elasped-time`, "^(\\d+)h_")[, 2]
+    ) * 3600 +
+      as.numeric(
+        str_match(`elasped-time`, "h_(\\d+)m_")[, 2]
+      ) * 60 +
+      as.numeric(
+        str_match(`elasped-time`, "m_(\\d+)s$")[, 2]
+      )
+  )
+
+# Verify imported simulator measurements
+
+D_sim_all %>%
+  group_by(participant_id) %>%
+  summarise(
+    samples = n(),
+    observed_trials = n_distinct(Session, Trial),
+    missing_speed = sum(!is.finite(speed)),
+    missing_timestamp = sum(!is.finite(clock_s)),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Correct known recording interruptions
+
+D_sim_corrected <- correct_interruptions(D_sim_all)
+
+# Check corrected recordings
+
+interrupted_trials(D_sim_corrected) %>%
+  group_by(
+    participant_id, Session, Trial, source_file
+  ) %>%
+  summarise(
+    samples = n(),
+    first_clock = min(clock_s),
+    last_clock = max(clock_s),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Gaps across all simulator recordings
+
+D_gaps_all <- D_sim_corrected %>%
+  distinct(
+    participant_id, Session, Trial, clock_s
+  ) %>%
+  group_by(participant_id, Session, Trial) %>%
+  arrange(clock_s, .by_group = TRUE) %>%
+  mutate(
+    gap_s = clock_s - lag(clock_s),
+    elapsed_min = (clock_s - min(clock_s)) / 60
+  ) %>%
+  filter(gap_s > 2) %>%
+  ungroup()
+
+# Identify transitions between Parts A and B
+
+D_boundaries_auto <- D_gaps_all %>%
+  filter(between(elapsed_min, 10, 17)) %>%
+  group_by(participant_id, Session, Trial) %>%
+  slice_max(gap_s, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  transmute(
+    participant_id,
+    Session,
+    Trial,
+    start_B = clock_s
+  )
+
+# Previously identified boundary corrections
+
+# D_boundary_overrides comes from the private configuration.
+# Apply participant-specific boundaries
+
+D_boundaries <- D_sim_corrected %>%
+  distinct(participant_id, Session, Trial) %>%
+  left_join(
+    D_boundaries_auto,
+    by = c("participant_id", "Session", "Trial")
+  ) %>%
+  left_join(
+    D_boundary_overrides,
+    by = c("participant_id", "Session", "Trial")
+  ) %>%
+  mutate(
+    boundary_method = case_when(
+      !is.na(corrected_start_B) ~ "Manual correction",
+      !is.na(start_B) ~ "Recording gap",
+      TRUE ~ "Boundary not identified"
+    ),
+
+    start_B = coalesce(corrected_start_B, start_B)
+  ) %>%
+  select(
+    participant_id, Session, Trial,
+    start_B, boundary_method
+  )
+```
+
+```{r}
+# Check identified boundaries
+
+D_boundary_check <- D_sim_corrected %>%
+  group_by(participant_id, Session, Trial) %>%
+  summarise(
+    start_A = min(clock_s),
+    end_trial = max(clock_s),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    D_boundaries,
+    by = c("participant_id", "Session", "Trial")
+  ) %>%
+  left_join(
+    D_sim_corrected %>%
+      distinct(participant_id, Session, Trial, clock_s) %>%
+      rename(start_B = clock_s) %>%
+      mutate(boundary_observed = TRUE),
+    by = c(
+      "participant_id", "Session", "Trial", "start_B"
+    )
+  ) %>%
+  mutate(
+    boundary_observed = coalesce(
+      boundary_observed, FALSE
+    ),
+
+    duration_A_min = (start_B - start_A) / 60,
+
+    duration_B_min = (end_trial - start_B) / 60
+  )
+
+# Boundary availability per participant
+
+D_boundary_check %>%
+  count(participant_id, boundary_method) %>%
+  pivot_wider(
+    names_from = boundary_method,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Inspect manual corrections and questionable boundaries
+
+D_boundary_check %>%
+  filter(
+    boundary_method != "Recording gap" |
+      !boundary_observed |
+      !between(duration_A_min, 10, 17) |
+      !between(duration_B_min, 10, 17)
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+```{r}
+# Assign lesson parts and elapsed replay time
+
+D_sim_aligned <- D_sim_corrected %>%
+  left_join(
+    D_boundary_check %>%
+      select(
+        participant_id, Session, Trial,
+        start_A, start_B
+      ),
+    by = c("participant_id", "Session", "Trial")
+  ) %>%
+  mutate(
+    lesson_part = if_else(
+      clock_s < start_B, "A", "B"
+    ),
+
+    replay_s = clock_s - if_else(
+      lesson_part == "A", start_A, start_B
+    ),
+
+    trial_order = (Session - 1) * 4 + Trial
+  )
+
+stopifnot(
+  !anyNA(D_sim_aligned$lesson_part),
+  !anyNA(D_sim_aligned$replay_s),
+  all(D_sim_aligned$replay_s >= 0),
+  nrow(D_sim_aligned) == nrow(D_sim_corrected)
+)
+```
+
+```{r}
+# Verify lesson-part assignment
+
+D_part_check <- D_sim_aligned %>%
+  group_by(
+    participant_id, Session, Trial, lesson_part
+  ) %>%
+  summarise(
+    samples = n(),
+
+    first_replay_s = min(replay_s),
+
+    duration_s = max(replay_s),
+
+    duration_min = duration_s / 60,
+
+    recorded_seconds = n_distinct(clock_s),
+
+    missing_seconds =
+      max(clock_s) - min(clock_s) + 1 -
+      recorded_seconds,
+
+    .groups = "drop"
+  )
+
+D_part_check %>%
+  group_by(participant_id) %>%
+  summarise(
+    lesson_parts = n(),
+
+    minimum_duration = min(duration_min),
+
+    median_duration = median(duration_min),
+
+    maximum_duration = max(duration_min),
+
+    missing_seconds = sum(missing_seconds),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+```{r}
+# Inspect unusual lesson durations
+
+D_part_check %>%
+  filter(
+    !between(duration_min, 10, 17) |
+      first_replay_s != 0
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+## Construction of hazard related measurements
+
+```{r}
+
+# Reconstruct equally spaced simulator timestamps
+
+D_sim_equidistant <- D_sim_aligned %>%
+  group_by(
+    participant_id, Session, Trial,
+    lesson_part, replay_s
+  ) %>%
+  mutate(
+    replay_s_new = replay_s +
+      (row_number() - 1) / n()
+  ) %>%
+  ungroup()
+
+# Verify reconstructed timestamps
+
+stopifnot(
+  nrow(D_sim_equidistant) == nrow(D_sim_aligned),
+
+  nrow(D_sim_equidistant) ==
+    n_distinct(
+      D_sim_equidistant$participant_id,
+      D_sim_equidistant$Session,
+      D_sim_equidistant$Trial,
+      D_sim_equidistant$lesson_part,
+      D_sim_equidistant$replay_s_new
+    )
+)
+
+```
+
+```{r}
+#Sampling Frequency
+D_sim_equidistant %>%
+  count(
+    participant_id, Session, Trial,
+    lesson_part, replay_s,
+    name = "samples"
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    minimum = min(samples),
+    median = median(samples),
+    mean = mean(samples),
+    maximum = max(samples),
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 2)
+
+```
+
+```{r}
+# Verify reconstructed sampling intervals
+
+D_sim_equidistant %>%
+  group_by(
+    participant_id, Session, Trial, lesson_part
+  ) %>%
+  arrange(replay_s_new, .by_group = TRUE) %>%
+  mutate(
+    dt = replay_s_new - lag(replay_s_new)
+  ) %>%
+  ungroup() %>%
+  group_by(participant_id) %>%
+  summarise(
+    median_dt = median(dt, na.rm = TRUE),
+    minimum_dt = min(dt, na.rm = TRUE),
+    maximum_dt = max(dt, na.rm = TRUE),
+    nonpositive_intervals = sum(dt <= 0, na.rm = TRUE),
+    gaps_over_025s = sum(dt > 0.25, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 4)
+```
+
+```{r}
+
+D_sim_equidistant %>%
+  filter(
+    participant_id == check_id,
+    Session == 1,
+    Trial == 1,
+    lesson_part == "A"
+  ) %>%
+  select(
+    replay_s,
+    replay_s_new,
+    speed_kmh
+  ) %>%
+  head(20)
+
+```
+
+```{r}
+# Prepare all coded hazards
+
+D_hazards <- D_events %>%
+  mutate(
+    visible_sec = floor(visible_s),
+    encounter_sec = floor(encounter_s)
+  )
+
+# Verify unique hazard identifiers
+
+stopifnot(
+  nrow(D_hazards) ==
+    n_distinct(
+      D_hazards$participant_id,
+      D_hazards$hazard_id
+    )
+)
+
+# Simulator measurements per second
+
+D_sim_seconds <- D_sim_aligned %>%
+  group_by(
+    participant_id, Session, Trial,
+    lesson_part, replay_s
+  ) %>%
+  summarise(
+    speed_kmh = median(speed_kmh, na.rm = TRUE),
+    steer = median(steer, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+
+# Coded hazards with reconstructed simulator timestamps
+
+D_hazard_samples <- D_hazards %>%
+  filter(
+    is.finite(visible_s),
+    is.finite(encounter_s),
+    duration_s > 0
+  ) %>%
+  left_join(
+    D_sim_equidistant %>%
+      select(
+        participant_id, Session, Trial,
+        lesson_part, replay_s_new,
+        speed_kmh, steer
+      ),
+    by = join_by(
+      participant_id,
+      Session,
+      Trial,
+      lesson_part,
+      visible_s <= replay_s_new,
+      encounter_s >= replay_s_new
+    ),
+    relationship = "many-to-many"
+  )
+
+# Velocity observations for each hazard
+
+D_seconds <- D_hazard_samples %>%
+  filter(!is.na(replay_s_new)) %>%
+  select(
+    participant_id,
+    hazard_id,
+    replay_s = replay_s_new,
+    speed_kmh,
+    steer
+  ) %>%
+  arrange(
+    participant_id,
+    hazard_id,
+    replay_s
+  )
+
+stopifnot(
+  nrow(D_seconds) ==
+    n_distinct(
+      D_seconds$participant_id,
+      D_seconds$hazard_id,
+      D_seconds$replay_s
+    )
+)
+
+```
+
+```{r}
+#number of observations
+D_seconds %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n_distinct(hazard_id),
+    observations = n(),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+
+```
+
+```{r}
+# Inspect the first hazard for the designated quality check
+D_seconds %>%
+  filter(
+    participant_id == check_id,
+    hazard_id == 1
+  ) %>%
+  ggplot(aes(
+    x = replay_s,
+    y = speed_kmh
+  )) +
+  geom_line() +
+  geom_point(size = 1) +
+  labs(
+    x = "Replay time (s)",
+    y = "Velocity (km/h)"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+
+# Audit missing or incomplete simulator intervals
+
+D_alignment_audit <- D_hazards %>%
+  left_join(
+    D_seconds %>%
+      filter(is.finite(speed_kmh)) %>%
+      group_by(participant_id, hazard_id) %>%
+      arrange(replay_s, .by_group = TRUE) %>%
+      summarise(
+        matched_samples = n(),
+        matched_seconds = n_distinct(floor(replay_s)),
+        first_sample = first(replay_s),
+        last_sample = last(replay_s),
+        maximum_gap = max(c(0, diff(replay_s))),
+        .groups = "drop"
+      ),
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  mutate(
+    matched_samples = replace_na(matched_samples, 0L),
+    matched_seconds = replace_na(matched_seconds, 0L),
+
+    expected_seconds = encounter_sec - visible_sec + 1,
+
+    start_gap = first_sample - visible_s,
+    end_gap = encounter_s - last_sample,
+
+    alignment_status = case_when(
+      is.na(visible_s) | is.na(encounter_s) ~
+        "Invalid timestamp",
+
+      duration_s <= 0 ~
+        "Reversed or zero-length interval",
+
+      matched_samples == 0 ~
+        "No matched simulator samples",
+                          #hazard interval as incomplete when:
+      matched_samples < 2 | #Fewer than two valid velocity observations are available
+        start_gap > 0.25 |#first observation > 0.25 s after the hazard is visible
+        end_gap > 0.25 |#last observation > 0.25 s before the coded encounter end point
+        maximum_gap > 0.25 ~ #gap >0.25 s between consecutive valid velocity observations
+        "Incomplete simulator interval",
+
+      TRUE ~
+        "Complete simulator interval"
+    )
+  )
+
+stopifnot(
+  nrow(D_alignment_audit) == nrow(D_events)
+)
+
+# Alignment summary per participant
+
+D_alignment_audit %>%
+  count(participant_id, alignment_status) %>%
+  pivot_wider(
+    names_from = alignment_status,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  knitr::kable()
+
+```
+
+```{r}
+
+D_alignment_audit %>%
+  filter(
+    alignment_status != "Complete simulator interval"
+  ) %>%
+  select(
+    participant_id,
+    hazard_id,
+    Session,
+    Trial,
+    Event_Code,
+    matched_samples,
+    start_gap,
+    end_gap,
+    maximum_gap,
+    alignment_status
+  ) %>%
+  knitr::kable(digits = 3)
+
+```
+
+### Velocity and Timing Measurements
+
+```{r}
+# Velocity measurements for each hazard
+
+D_measurements <- D_seconds %>%
+  filter(is.finite(speed_kmh)) %>%
+  group_by(participant_id, hazard_id) %>%
+  arrange(replay_s, .by_group = TRUE) %>%
+  summarise(
+    speed_visible_kmh = first(speed_kmh),
+    speed_encounter_kmh = last(speed_kmh),
+    speed_change_kmh = last(speed_kmh) - first(speed_kmh),
+    minimum_speed_kmh = min(speed_kmh),
+    stopped = any(abs(speed_kmh) <= 1),
+    .groups = "drop"
+  )
+
+# Timing of velocity adjustments
+
+D_timing <- D_seconds %>%
+  filter(is.finite(speed_kmh)) %>%
+  left_join(
+    D_hazards %>%
+      select(participant_id, hazard_id, visible_s),
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  group_by(participant_id, hazard_id) %>%
+  arrange(replay_s, .by_group = TRUE) %>%
+  mutate(
+    start_speed = first(speed_kmh),
+
+    slowing = start_speed > 2 &
+      speed_kmh <= start_speed - 2,
+
+    stopped_now = abs(speed_kmh) <= 1,
+
+    started_stopped = abs(start_speed) <= 1
+  ) %>%
+  summarise(
+    time_to_slow_s = if (any(slowing, na.rm = TRUE)) {
+      min(replay_s[slowing], na.rm = TRUE) -
+        first(visible_s)
+    } else NA_real_,
+
+    time_to_stop_s = if (
+      isFALSE(first(started_stopped)) &&
+      any(stopped_now, na.rm = TRUE)
+    ) {
+      min(replay_s[stopped_now], na.rm = TRUE) -
+        first(visible_s)
+    } else NA_real_,
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Verify velocity and timing measurements
+
+D_measurements %>%
+  left_join(
+    D_timing,
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  semi_join(
+    D_alignment_audit %>%
+      filter(
+        alignment_status == "Complete simulator interval"
+      ),
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n(),
+
+    missing_velocity = sum(
+      is.na(speed_visible_kmh)
+    ),
+
+    median_initial_velocity = median(
+      speed_visible_kmh, na.rm = TRUE
+    ),
+
+    median_velocity_change = median(
+      speed_change_kmh, na.rm = TRUE
+    ),
+
+    slowing_responses = sum(
+      is.finite(time_to_slow_s)
+    ),
+
+    median_time_to_slow = median(
+      time_to_slow_s, na.rm = TRUE
+    ),
+
+    negative_timing = sum(
+      time_to_slow_s < 0, na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+### Acceleration and Deceleration
+
+```{r}
+# Acceleration during each hazard
+
+D_acceleration <- D_seconds %>%
+  group_by(participant_id, hazard_id) %>%
+  arrange(replay_s, .by_group = TRUE) %>%
+  mutate(
+    dt = replay_s - lag(replay_s),
+
+    acceleration_mps2 = if_else(
+      dt > 0 & dt <= 0.25 &
+        is.finite(speed_kmh) &
+        is.finite(lag(speed_kmh)),
+
+      ((speed_kmh - lag(speed_kmh)) / 3.6) / dt,
+
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+
+# Mean and peak deceleration
+
+D_deceleration <- D_acceleration %>%
+  group_by(participant_id, hazard_id) %>%
+  summarise(
+    mean_deceleration = case_when(
+      all(is.na(acceleration_mps2)) ~ NA_real_,
+
+      !any(acceleration_mps2 < 0, na.rm = TRUE) ~ 0,
+
+      TRUE ~ -mean(
+        acceleration_mps2[acceleration_mps2 < 0],
+        na.rm = TRUE
+      )
+    ),
+
+    peak_deceleration = if (
+      all(is.na(acceleration_mps2))
+    ) {
+      NA_real_
+    } else {
+      max(0, -min(acceleration_mps2, na.rm = TRUE))
+    },
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Verify acceleration and deceleration measurements
+
+D_deceleration %>%
+  semi_join(
+    D_alignment_audit %>%
+      filter(
+        alignment_status == "Complete simulator interval"
+      ),
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n(),
+
+    missing_deceleration = sum(
+      is.na(mean_deceleration)
+    ),
+
+    no_deceleration = sum(
+      mean_deceleration == 0, na.rm = TRUE
+    ),
+
+    median_mean_deceleration = median(
+      mean_deceleration, na.rm = TRUE
+    ),
+
+    median_peak_deceleration = median(
+      peak_deceleration, na.rm = TRUE
+    ),
+
+    maximum_peak_deceleration = max(
+      peak_deceleration, na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+### Combining hazard-related measurements
+
+```{r}
+D_final <- D_hazards %>%
+  left_join(
+    D_measurements,
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  left_join(
+    D_timing,
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  left_join(
+    D_deceleration,
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  left_join(
+    D_alignment_audit %>%
+      select(
+        participant_id,
+        hazard_id,
+        matched_samples,
+        matched_seconds,
+        expected_seconds,
+        alignment_status
+      ),
+    by = c("participant_id", "hazard_id")
+  )
+
+# Verify the number of observations
+
+stopifnot(
+  nrow(D_final) == nrow(D_events),
+
+  nrow(D_final) == n_distinct(
+    D_final$participant_id,
+    D_final$hazard_id
+  )
+)
+
+# Check the calculated measurements
+
+D_final %>%
+  filter(
+    alignment_status == "Complete simulator interval"
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n(),
+    missing_velocity = sum(is.na(speed_visible_kmh)),
+    median_initial_velocity = median(speed_visible_kmh),
+    median_velocity_change = median(speed_change_kmh),
+    median_deceleration = median(
+      mean_deceleration, na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+### Manual behavioural observations and relative mesuraments
+
+```{r}
+D_speed_assessment <- D_final %>%
+  mutate(
+    # Manual behavioural observations
+
+    notes_clean = str_squish(Notes),
+
+    manual_response = case_when(
+      notes_clean == "Driver stops" ~ "Stopped",
+      notes_clean == "Driver slows down" ~ "Slowed down",
+      notes_clean == "Driver does not stop" ~ "Did not stop",
+      TRUE ~ NA_character_
+    ),
+
+    # Recorded collisions
+
+    collision_recorded = str_detect(
+      str_to_lower(
+        str_squish(coalesce(Collided, ""))
+      ),
+      "^collid|^collision"
+    ),
+
+    # Relative timing of velocity reduction
+
+    relative_slowing = if_else(
+      alignment_status == "Complete simulator interval" &
+        duration_s > 0,
+
+      time_to_slow_s / duration_s,
+
+      NA_real_
+    ),
+
+    # Proportional velocity change
+
+    relative_speed_change = if_else(
+      alignment_status == "Complete simulator interval" &
+        speed_visible_kmh > 2 &
+        speed_encounter_kmh >= 0,
+
+      speed_change_kmh / speed_visible_kmh,
+
+      NA_real_
+    )
+  )
+```
+
+### Dataset for learning curve analysis
+
+```{r}
+D_learning <- D_speed_assessment %>%
+  select(
+    participant_id,
+    hazard_id,
+    Session,
+    Trial,
+    trial_order,
+    lesson_part,
+    Event_Code,
+    duration_s,
+    speed_visible_kmh,
+    speed_encounter_kmh,
+    speed_change_kmh,
+    relative_speed_change,
+    minimum_speed_kmh,
+    time_to_slow_s,
+    relative_slowing,
+    time_to_stop_s,
+    mean_deceleration,
+    peak_deceleration,
+    stopped,
+    manual_response,
+    collision_recorded,
+    matched_samples,
+    matched_seconds,
+    expected_seconds,
+    alignment_status
+  )
+
+stopifnot(
+  nrow(D_learning) == nrow(D_events),
+
+  nrow(D_learning) == n_distinct(
+    D_learning$participant_id,
+    D_learning$hazard_id
+  )
+)
+
+glimpse(D_learning)
+```
+
+```{r}
+# Verify relative timing measurements
+
+D_learning %>%
+  filter(
+    alignment_status == "Complete simulator interval"
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n(),
+
+    available_relative_slowing = sum(
+      is.finite(relative_slowing)
+    ),
+
+    minimum_relative_slowing = min(
+      relative_slowing, na.rm = TRUE
+    ),
+
+    median_relative_slowing = median(
+      relative_slowing, na.rm = TRUE
+    ),
+
+    maximum_relative_slowing = max(
+      relative_slowing, na.rm = TRUE
+    ),
+
+    invalid_relative_slowing = sum(
+      relative_slowing < -1e-8 |
+        relative_slowing > 1 + 1e-8,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+### Continuous velocity profiles
+
+```{r}
+# Continuous velocity profiles for each hazard
+
+D_profiles <- D_acceleration %>%
+  filter(is.finite(speed_kmh)) %>%
+  inner_join(
+    D_final %>%
+      select(
+        participant_id,
+        hazard_id,
+        Event_Code,
+        trial_order,
+        visible_s,
+        encounter_s,
+        duration_s,
+        alignment_status
+      ),
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  mutate(
+    time_from_visibility = replay_s - visible_s,
+
+    encounter_progress = if_else(
+      duration_s > 0,
+      time_from_visibility / duration_s,
+      NA_real_
+    )
+  ) %>%
+  select(
+    participant_id,
+    hazard_id,
+    Event_Code,
+    trial_order,
+    time_from_visibility,
+    encounter_progress,
+    speed_kmh,
+    acceleration_mps2,
+    alignment_status
+  )
+```
+
+```{r}
+# Verify continuous velocity profiles
+
+D_profiles %>%
+  filter(
+    alignment_status == "Complete simulator interval"
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n_distinct(hazard_id),
+
+    observations = n(),
+
+    minimum_time = min(time_from_visibility),
+
+    maximum_time = max(time_from_visibility),
+
+    minimum_progress = min(encounter_progress),
+
+    maximum_progress = max(encounter_progress),
+
+    invalid_progress = sum(
+      !is.finite(encounter_progress) |
+        encounter_progress < -1e-8 |
+        encounter_progress > 1 + 1e-8
+    ),
+
+    duplicate_observations = n() -
+      n_distinct(hazard_id, time_from_visibility),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 4)
+```
+
+```{r}
+# Compare profiles with the alignment audit
+
+D_profile_check <- D_alignment_audit %>%
+  filter(
+    alignment_status == "Complete simulator interval"
+  ) %>%
+  select(
+    participant_id,
+    hazard_id,
+    matched_samples
+  ) %>%
+  left_join(
+    D_profiles %>%
+      count(
+        participant_id,
+        hazard_id,
+        name = "profile_samples"
+      ),
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  mutate(
+    profile_samples = replace_na(profile_samples, 0L)
+  )
+
+D_profile_check %>%
+  summarise(
+    hazards = n(),
+    expected_samples = sum(matched_samples),
+    actual_samples = sum(profile_samples),
+    mismatched_hazards = sum(
+      matched_samples != profile_samples
+    )
+  ) %>%
+  knitr::kable()
+```
+
+### Validation of hazard-related measurements
+
+```{r}
+D_learning %>%
+  filter(
+    alignment_status == "Complete simulator interval"
+  ) %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n(),
+
+    trials = n_distinct(trial_order),
+
+    available_relative_slowing = sum(
+      is.finite(relative_slowing)
+    ),
+
+    available_proportional_change = sum(
+      is.finite(relative_speed_change)
+    ),
+
+    median_relative_slowing = median(
+      relative_slowing, na.rm = TRUE
+    ),
+
+    median_proportional_change = median(
+      relative_speed_change, na.rm = TRUE
+    ),
+
+    missing_manual_response = sum(
+      is.na(manual_response)
+    ),
+
+    collisions_recorded = sum(
+      collision_recorded
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+
+```
+
+## Longitudinal Driving Fluency
+
+### Acceleration and jerk across driving trials
+
+```{r}
+# Trial-level driving fluency is calculated using velocity measurements aggregated per second.
+# This reduces sensitivity to small fluctuations in reconstructed sampling intervals.
+#This is how I originally made it.
+
+D_fluency_seconds <- D_sim_seconds %>%
+  group_by(
+    participant_id, Session, Trial, lesson_part
+  ) %>%
+  arrange(replay_s, .by_group = TRUE) %>%
+  mutate(
+    velocity_mps = speed_kmh / 3.6,
+
+    dt = replay_s - lag(replay_s),
+
+    acceleration_mps2 = if_else(
+      dt == 1,
+      velocity_mps - lag(velocity_mps),
+      NA_real_
+    ),
+
+    jerk_mps3 = if_else(
+      dt == 1,
+      acceleration_mps2 - lag(acceleration_mps2),
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+```
+
+## Trial Level Measurements
+
+### General driving velocity and longitudinal smoothness
+
+```{r}
+D_trial_fluency <- D_fluency_seconds %>%
+  group_by(
+    participant_id, Session, Trial
+  ) %>%
+  summarise(
+    mean_speed_kmh = mean(
+      abs(speed_kmh), na.rm = TRUE
+    ),
+
+    median_speed_kmh = median(
+      abs(speed_kmh), na.rm = TRUE
+    ),
+
+    rms_acceleration = sqrt(
+      mean(acceleration_mps2^2, na.rm = TRUE)
+    ),
+
+    rms_jerk = sqrt(
+      mean(jerk_mps3^2, na.rm = TRUE)
+    ),
+
+    stationary_proportion = mean(
+      speed_kmh == 0, na.rm = TRUE
+    ),
+
+    recorded_seconds = n(),
+
+    valid_jerk_seconds = sum(
+      is.finite(jerk_mps3)
+    ),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    trial_order = (Session - 1) * 4 + Trial
+  )
+
+```
+
+### Validation of trial-level measurements
+
+```{r}
+stopifnot(
+  nrow(D_trial_fluency) ==
+    sum(D_participants$trials_completed),
+
+  nrow(D_trial_fluency) ==
+    n_distinct(
+      D_trial_fluency$participant_id,
+      D_trial_fluency$trial_order
+    ),
+
+  all(is.finite(D_trial_fluency$rms_jerk))
+)
+
+D_trial_fluency %>%
+  group_by(participant_id) %>%
+  summarise(
+    trials = n(),
+
+    mean_driving_speed = mean(mean_speed_kmh),
+
+    mean_rms_acceleration = mean(rms_acceleration),
+
+    mean_rms_jerk = mean(rms_jerk),
+
+    minimum_jerk = min(rms_jerk),
+
+    maximum_jerk = max(rms_jerk),
+
+    mean_stationary_percentage =
+      mean(stationary_proportion) * 100,
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+### Comparison of hazard-level and trial level coverage
+
+```{r}
+# Compare simulator and hazard data availability
+
+D_trial_hazard_coverage <- D_trial_fluency %>%
+  select(
+    participant_id,
+    Session,
+    Trial,
+    trial_order
+  ) %>%
+  left_join(
+    D_learning %>%
+      group_by(participant_id, trial_order) %>%
+      summarise(
+        coded_hazards = n(),
+
+        complete_hazards = sum(
+          alignment_status == "Complete simulator interval"
+        ),
+
+        .groups = "drop"
+      ),
+    by = c("participant_id", "trial_order")
+  ) %>%
+  mutate(
+    coded_hazards = replace_na(coded_hazards, 0L),
+    complete_hazards = replace_na(complete_hazards, 0L)
+  )
+
+# Identify trials without usable hazard observations
+
+D_trial_hazard_coverage %>%
+  filter(complete_hazards == 0) %>%
+  knitr::kable()
+```
+
+## Export of Prepared Datasets
+
+```{r}
+# Directory for prepared datasets
+
+prepared_dir <- file.path(
+  analysis_dir, "Prepared_Data_Equidistant"
+)
+dir.create(
+  prepared_dir,
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+# Final validation
+
+stopifnot(
+  nrow(D_learning) == nrow(D_events),
+
+  nrow(D_alignment_audit) == nrow(D_events),
+
+  nrow(D_trial_fluency) ==
+    sum(D_participants$trials_completed),
+
+  sum(D_lesson_coverage$trial_completed) ==
+    sum(D_participants$trials_completed) * 2
+)
+
+# Export hazard-related datasets
+
+walk(
+  D_participants$participant_id,
+  function(id) {
+
+    write_csv(
+      D_learning %>%
+        filter(participant_id == id),
+      file.path(
+        prepared_dir,
+        paste0(id, "_learning_measures.csv")
+      )
+    )
+
+    write_csv(
+      D_profiles %>%
+        filter(participant_id == id),
+      file.path(
+        prepared_dir,
+        paste0(id, "_speed_profiles.csv")
+      )
+    )
+
+    write_csv(
+      D_alignment_audit %>%
+        filter(participant_id == id),
+      file.path(
+        prepared_dir,
+        paste0(id, "_alignment_audit.csv")
+      )
+    )
+
+    write_csv(
+      D_lesson_coverage %>%
+        filter(participant_id == id),
+      file.path(
+        prepared_dir,
+        paste0(id, "_lesson_coverage.csv")
+      )
+    )
+  }
+)
+
+# Export trial-level measurements
+
+write_csv(
+  D_trial_fluency,
+  file.path(prepared_dir, "Trial_fluency.csv")
+)
+# Export trial-level hazard coverage
+
+write_csv(
+  D_trial_hazard_coverage,
+  file.path(prepared_dir, "Trial_hazard_coverage.csv")
+)
+```
+
+```{r}
+D_export_check <- tibble(
+  dataset = c(
+    "Learning measures",
+    "Speed profiles",
+    "Alignment audit",
+    "Lesson coverage",
+    "Trial fluency"
+  ),
+
+  files = c(
+    length(list.files(
+      prepared_dir,
+      pattern = "_learning_measures\\.csv$"
+    )),
+
+    length(list.files(
+      prepared_dir,
+      pattern = "_speed_profiles\\.csv$"
+    )),
+
+    length(list.files(
+      prepared_dir,
+      pattern = "_alignment_audit\\.csv$"
+    )),
+
+    length(list.files(
+      prepared_dir,
+      pattern = "_lesson_coverage\\.csv$"
+    )),
+
+    as.integer(file.exists(
+      file.path(prepared_dir, "Trial_fluency.csv")
+    ))
+  )
+)
+
+D_export_check %>%
+  knitr::kable()
+```
+
+```{r}
+stopifnot(
+  all(D_export_check$files == c(13, 13, 13, 13, 1)),
+
+  file.exists(
+    file.path(prepared_dir, "Trial_hazard_coverage.csv")
+  )
+)
+```
