@@ -1,0 +1,4067 @@
+---
+title: "Learning-Curve Analysis of Hazard-Handling Performance"
+format: docx
+editor: visual
+execute:
+  echo: false
+  message: false
+---
+
+# 1. Aim
+
+The aim of this analysis is to investigate whether repeated observations of driving behaviour support the estimation of individual learning curves for hazard anticipation. To do so, I first explore different behavioural measurements derived from the simulator data and examine how they change across repeated trials.
+
+The initial analyses revealed difficulties in identifying measurements that consistently capture the development of hazard anticipation. Although some measurements showed patterns suggestive of learning, others showed considerable differences between participants or did not support the proposed learning curve models.
+
+Following these observations, I reconstructed the simulator timestamps to retain the original velocity observations at approximately 10 Hz. This allowed me to explore an alternative approach based on the shape of individual velocity profiles, distinguishing between hazard awareness (HA) and non-hazard awareness (NHA) responses and estimating the timeliness and strength of velocity reduction.
+
+# 2. Data and Outcome Measures
+
+```{r}
+#| message: false
+
+library(tidyverse)
+
+# Main analysis directory
+
+# Only load a trusted local configuration. See the repository README.
+config_path <- path.expand(Sys.getenv("GD_CONFIG", unset = "~/GD_private.R"))
+if (!file.exists(config_path)) {
+  stop("Private study configuration missing. See README.md for setup.")
+}
+source(config_path, local = TRUE)
+stopifnot(dir.exists(analysis_dir))
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Directory containing the reconstructed velocity data
+
+prepared_dir <- file.path(
+  analysis_dir,
+  "Prepared_Data_Equidistant"
+)
+stopifnot(dir.exists(prepared_dir))
+
+# Identify prepared participant files
+
+D_files <- tibble(
+  path = list.files(
+    prepared_dir,
+    pattern = "^P[0-9]+_(learning_measures|speed_profiles)\\.csv$",
+    recursive = FALSE,
+    full.names = TRUE
+  )
+) %>%
+  mutate(
+    filename = basename(path),
+
+    participant_id = str_extract(
+      filename, "^P\\d+"
+    ),
+
+    dataset = str_match(
+      filename,
+      "^P\\d+_(learning_measures|speed_profiles)\\.csv$"
+    )[, 2]
+  )
+
+```
+
+```{r}
+# Check for duplicate prepared files
+D_duplicates <- D_files %>%
+  count(participant_id, dataset) %>%
+  filter(n > 1)
+
+stopifnot(
+  nrow(D_files) > 0,
+  nrow(D_duplicates) == 0
+)
+
+# Pair the two datasets for each participant
+D_file_check <- D_files %>%
+  select(participant_id, dataset, path) %>%
+  mutate(
+    dataset = factor(
+      dataset,
+      levels = c("learning_measures", "speed_profiles")
+    )
+  ) %>%
+  pivot_wider(
+    names_from = dataset,
+    values_from = path,
+    names_expand = TRUE
+  ) %>%
+  mutate(
+    ready = !is.na(learning_measures) &
+      !is.na(speed_profiles)
+  )
+
+# Participants with both prepared datasets
+D_ready <- D_file_check %>%
+  filter(ready)
+
+stopifnot(
+  nrow(D_files) == 2 * nrow(D_participants),
+  nrow(D_ready) == nrow(D_participants),
+  setequal(
+    D_ready$participant_id,
+    D_participants$participant_id
+  )
+)
+
+```
+
+```{r}
+# Import hazard-level measurements
+D_learning <- map_dfr(
+  D_ready$learning_measures,
+  ~ read_csv(
+    .x,
+    col_types = cols(
+      .default = col_double(),
+      participant_id = col_character(),
+      lesson_part = col_character(),
+      Event_Code = col_character(),
+      manual_response = col_character(),
+      alignment_status = col_character(),
+      stopped = col_logical(),
+      collision_recorded = col_logical()
+    )
+  )
+)
+
+# Import continuous velocity measurements
+D_profiles_all <- map_dfr(
+  D_ready$speed_profiles,
+  ~ read_csv(
+    .x,
+    col_types = cols(
+      .default = col_double(),
+      participant_id = col_character(),
+      Event_Code = col_character(),
+      alignment_status = col_character()
+    )
+  )
+)
+
+# Verify unique hazard identifiers within participants
+stopifnot(
+  nrow(D_learning) ==
+    n_distinct(D_learning$participant_id, D_learning$hazard_id)
+)
+
+# Retain complete intervals for behavioural analysis
+D_approach <- D_learning %>%
+  filter(
+    alignment_status == "Complete simulator interval"
+  )
+
+# Continuous profiles of usable hazard encounters
+D_speed_profiles <- D_profiles_all %>%
+  semi_join(
+    D_approach,
+    by = c("participant_id", "hazard_id")
+  )
+```
+
+```{r}
+# Import trial-level driving fluency measurements
+
+D_trial_fluency <- read_csv(
+  file.path(
+    prepared_dir,
+    "Trial_fluency.csv"
+  ),
+  show_col_types = FALSE
+)
+```
+
+```{r}
+# Verify imported datasets
+
+tibble(
+  participants = n_distinct(
+    D_learning$participant_id
+  ),
+
+  coded_hazards = nrow(D_learning),
+
+  retained_hazards = nrow(D_approach),
+
+  excluded_hazards =
+    nrow(D_learning) - nrow(D_approach),
+
+  velocity_observations = nrow(D_speed_profiles),
+
+  hazard_trials = n_distinct(
+    D_approach$participant_id,
+    D_approach$trial_order
+  ),
+
+  fluency_trials = nrow(D_trial_fluency)
+) %>%
+  knitr::kable()
+```
+
+```{r}
+# Verify the temporal resolution of velocity profiles
+
+D_speed_profiles %>%
+  group_by(participant_id, hazard_id) %>%
+  arrange(time_from_visibility, .by_group = TRUE) %>%
+  mutate(
+    dt = time_from_visibility -
+      lag(time_from_visibility)
+  ) %>%
+  ungroup() %>%
+  group_by(participant_id) %>%
+  summarise(
+    hazards = n_distinct(hazard_id),
+    observations = n(),
+    median_dt = median(dt, na.rm = TRUE),
+    estimated_hz = 1 / median_dt,
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+# 3. Exploratory Analysis of Driving Behaviour
+
+Before estimating learning curves, I first examine how the different behavioural measurements change across repeated trials. I plot the individual hazard observations and use smoothers to explore the direction of change for each participant. This allows me to investigate whether participants show similar trends across trials or whether their driving behaviour develops differently.
+
+At this stage, I retain all available hazard categories and participants, including those with incomplete practice sequences.
+
+```{r}
+# Distribution of hazard encounters across participants
+
+D_approach %>%
+  count(Event_Code, participant_id) %>%
+  pivot_wider(
+    names_from = participant_id,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Exploratory learning trajectories
+
+plot_trajectory <- function(data, variable, y_label,
+                            plot_title, zero_line = FALSE) {
+
+  D_plot <- data %>%
+    filter(is.finite({{ variable }}))
+
+  D_smooth <- D_plot %>%
+    group_by(participant_id, Event_Code) %>%
+    filter(n_distinct(trial_order) >= 4) %>%
+    ungroup()
+
+  G <- ggplot(
+    D_plot,
+    aes(
+      x = trial_order,
+      y = {{ variable }},
+      colour = participant_id
+    )
+  ) +
+    geom_point(
+      alpha = 0.3,
+      size = 1.5
+    ) +
+    geom_smooth(
+      data = D_smooth,
+      method = "loess",
+      formula = y ~ x,
+      span = 1,
+      method.args = list(degree = 1),
+      se = FALSE,
+      linewidth = 0.9
+    ) +
+    facet_wrap(
+      ~ Event_Code,
+      ncol = 2,
+      scales = "free_y",
+      labeller = labeller(
+        Event_Code = function(x) {
+          str_wrap(
+            str_to_sentence(str_replace_all(x, "_", " ")),
+            width = 25
+          )
+        }
+      )
+    ) +
+    scale_x_continuous(
+      breaks = c(1, 3, 5, 7, 9, 12),
+      limits = c(1, 12)
+    ) +
+    labs(
+      x = "Trial",
+      y = y_label,
+      colour = "Participant",
+      title = plot_title
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+      legend.position = "bottom",
+      legend.title = element_blank(),
+      panel.grid.minor = element_blank(),
+      panel.spacing = grid::unit(1.2, "lines"),
+      strip.text = element_text(size = 10),
+      axis.text = element_text(size = 9)
+    )
+
+  if (zero_line) {
+    G <- G +
+      geom_hline(
+        yintercept = 0,
+        linetype = "dashed"
+      )
+  }
+
+  return(G)
+}
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 10
+
+# Velocity at first hazard visibility
+
+plot_trajectory(
+  D_approach,
+  speed_visible_kmh,
+  "Velocity at first hazard visibility (km/h)",
+  "Approach velocity across trials"
+)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 10
+
+# Velocity at the end of the hazard encounter
+
+plot_trajectory(
+  D_approach,
+  speed_encounter_kmh,
+  "Velocity at the end of the encounter (km/h)",
+  "Encounter velocity across trials"
+)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 10
+
+# Absolute velocity change
+
+plot_trajectory(
+  D_approach,
+  speed_change_kmh,
+  "Velocity change (km/h)",
+  "Absolute velocity change across trials",
+  zero_line = TRUE
+)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 10
+
+# Proportional velocity change
+
+plot_trajectory(
+  D_approach,
+  relative_speed_change,
+  "Proportional velocity change",
+  "Proportional velocity change across trials",
+  zero_line = TRUE
+) +
+  scale_y_continuous(
+    labels = scales::label_percent()
+  )
+```
+
+```{r}
+# Inspect unusually large proportional velocity changes
+
+D_extreme <- D_approach %>%
+  filter(relative_speed_change > 2) %>%
+  select(participant_id, hazard_id)
+
+D_speed_profiles %>%
+  semi_join(
+    D_extreme,
+    by = c("participant_id", "hazard_id")
+  ) %>%
+  ggplot(aes(
+    x = time_from_visibility,
+    y = speed_kmh
+  )) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(
+    ~ participant_id + hazard_id,
+    scales = "free_x",
+    ncol = 2
+  ) +
+  labs(
+    x = "Time since hazard visibility (s)",
+    y = "Velocity (km/h)",
+    title = "Encounters with large proportional velocity changes"
+  ) +
+  theme_minimal()
+
+```
+
+## 3.1 Timing of Velocity Reduction
+
+```{r}
+#| results: hide
+
+# Availability of slowing-time measurements
+
+D_approach %>%
+  group_by(participant_id, Event_Code) %>%
+  summarise(
+    encounters = n(),
+
+    eligible = sum(
+      speed_visible_kmh > 2, na.rm = TRUE
+    ),
+
+    slowing_observed = sum(
+      is.finite(time_to_slow_s)
+    ),
+
+    relative_timing_available = sum(
+      is.finite(relative_slowing)
+    ),
+
+    proportion_slowing = if_else(
+      eligible > 0,
+      slowing_observed / eligible,
+      NA_real_
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 2)
+```
+
+```{r}
+
+#| fig-width: 10
+#| fig-height: 7
+
+# Group hazard categories for readability
+
+hazards <- sort(unique(D_approach$Event_Code))
+
+hazard_groups <- split(
+  hazards,
+  ceiling(seq_along(hazards) / 4)
+)
+
+# Absolute time to slowing
+
+for (h in hazard_groups) {
+
+  G <- plot_trajectory(
+    D_approach %>% filter(Event_Code %in% h),
+    time_to_slow_s,
+    "Time to slowing (s)",
+    "Time to slowing across trials"
+  ) +
+    scale_y_continuous(n.breaks = 4)
+
+  print(G)
+}
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+
+# Relative timing of velocity reduction
+
+for (h in hazard_groups) {
+
+  G <- plot_trajectory(
+    D_approach %>% filter(Event_Code %in% h),
+    relative_slowing,
+    "Relative time to slowing",
+    "Relative timing of slowing across trials"
+  ) +
+    scale_y_continuous(
+      labels = scales::label_percent(),
+      n.breaks = 4
+    )
+
+  print(G)
+}
+```
+
+## 3.2 Deceleration Across Trials
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+
+# Mean deceleration across repeated trials
+
+for (h in hazard_groups) {
+
+  G <- plot_trajectory(
+    D_approach %>% filter(Event_Code %in% h),
+    mean_deceleration,
+    "Mean deceleration (m/s²)",
+    "Mean deceleration across trials"
+  ) +
+    scale_y_continuous(n.breaks = 4)
+
+  print(G)
+}
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+
+# Peak deceleration across repeated trials
+
+for (h in hazard_groups) {
+
+  G <- plot_trajectory(
+    D_approach %>% filter(Event_Code %in% h),
+    peak_deceleration,
+    "Peak deceleration (m/s²)",
+    "Peak deceleration across trials"
+  ) +
+    scale_y_continuous(n.breaks = 4)
+
+  print(G)
+}
+```
+
+## 3.3 Velocity Trajectories During Hazard Encounters
+
+```{r}
+#| fig-width: 10
+#| fig-height: 9
+
+# Continuous velocity trajectories
+
+for (h in sort(unique(D_speed_profiles$Event_Code))) {
+
+  G_speed <- D_speed_profiles %>%
+    filter(
+      Event_Code == h,
+      is.finite(encounter_progress),
+      is.finite(speed_kmh)
+    ) %>%
+    ggplot(aes(
+      x = encounter_progress,
+      y = speed_kmh,
+      group = interaction(participant_id, hazard_id),
+      colour = trial_order
+    )) +
+    geom_line(
+      alpha = 0.4,
+      linewidth = 0.7
+    ) +
+    facet_wrap(
+      ~ participant_id,
+      ncol = 2
+    ) +
+    scale_x_continuous(
+      labels = scales::label_percent(),
+      breaks = seq(0, 1, 0.25)
+    ) +
+    scale_colour_viridis_c(
+      limits = c(1, 12),
+      breaks = c(1, 4, 8, 12)
+    ) +
+    labs(
+      title = str_to_sentence(
+        str_replace_all(h, "_", " ")
+      ),
+      x = "Progress through hazard encounter",
+      y = "Velocity (km/h)",
+      colour = "Trial"
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+      legend.position = "bottom",
+      panel.grid.minor = element_blank()
+    )
+
+  print(G_speed)
+}
+```
+
+
+```{r}
+#| results: hide
+# Prepare continuous speed responses for modelling
+D_speed_response <- D_speed_profiles %>%
+  group_by(participant_id, hazard_id) %>%
+  arrange(time_from_visibility, .by_group = TRUE) %>%
+  mutate(
+    duration_s = max(time_from_visibility) -
+      min(time_from_visibility),
+
+    encounter_progress = if_else(
+      duration_s > 0,
+      (time_from_visibility - min(time_from_visibility)) /
+        duration_s,
+      NA_real_
+    ),
+
+    speed_change_from_start = speed_kmh - first(speed_kmh)
+  ) %>%
+  ungroup()
+
+# Check the durations of the recorded hazard intervals
+D_speed_response %>%
+  distinct(
+    participant_id, hazard_id,
+    Event_Code, duration_s
+  ) %>%
+  group_by(participant_id, Event_Code) %>%
+  summarise(
+    encounters = n(),
+    shortest_s = min(duration_s),
+    median_s = median(duration_s),
+    longest_s = max(duration_s),
+    single_point = sum(duration_s == 0),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf)
+
+```
+
+```{r}
+
+#| fig-width: 12
+#| fig-height: 7
+
+# Mean velocity reduction throughout the encounter
+
+D_speed_regulation <- D_speed_response %>%
+  group_by(
+    participant_id, hazard_id,
+    Event_Code, trial_order
+  ) %>%
+  arrange(time_from_visibility, .by_group = TRUE) %>%
+  summarise(
+    duration_s = max(time_from_visibility) -
+      min(time_from_visibility),
+
+    mean_speed_reduction_kmh = if (
+      duration_s > 0
+    ) {
+      -sum(
+        diff(time_from_visibility) *
+          (
+            head(speed_change_from_start, -1) +
+              tail(speed_change_from_start, -1)
+          ) / 2
+      ) / duration_s
+    } else {
+      NA_real_
+    },
+
+    .groups = "drop"
+  )
+
+# Changes across repeated trials
+
+hazards <- sort(unique(D_speed_regulation$Event_Code))
+
+hazard_pairs <- split(
+  hazards,
+  ceiling(seq_along(hazards) / 2)
+)
+
+for (h in hazard_pairs) {
+
+  G <- plot_trajectory(
+    D_speed_regulation %>%
+      filter(Event_Code %in% h),
+    mean_speed_reduction_kmh,
+    "Mean velocity reduction (km/h)",
+    "Mean velocity reduction across trials",
+    zero_line = TRUE
+  ) +
+    scale_y_continuous(n.breaks = 5) +
+    theme(
+      aspect.ratio = 0.8,
+      legend.position = "bottom",
+      axis.text = element_text(size = 11),
+      strip.text = element_text(size = 12),
+      panel.spacing = grid::unit(1.5, "lines")
+    )
+
+  print(G)
+}
+```
+
+Compare the direction of velocity change across hazard categories and trials.
+
+```{r}
+#| label: fig-individual-mean-reduction-apa
+#| fig-width: 6.5
+#| fig-height: 10
+#| warning: false
+#| message: false
+
+# Select pedestrian crossing encounters
+
+D_figure4 <- D_speed_regulation %>%
+  filter(
+    Event_Code == "PEDESTRIAN_CROSSING",
+    is.finite(mean_speed_reduction_kmh)
+  )
+
+# Require at least four trials for LOESS curves
+
+D_figure4_smooth <- D_figure4 %>%
+  group_by(participant_id) %>%
+  filter(n_distinct(trial_order) >= 4) %>%
+  ungroup()
+
+# Create Figure 4
+
+G_figure4 <- ggplot(
+  D_figure4,
+  aes(
+    x = trial_order,
+    y = mean_speed_reduction_kmh
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "grey50",
+    linewidth = 0.4
+  ) +
+  geom_point(
+    colour = "grey50",
+    alpha = 0.45,
+    size = 1.5
+  ) +
+  geom_smooth(
+    data = D_figure4_smooth,
+    method = "loess",
+    formula = y ~ x,
+    span = 1,
+    method.args = list(degree = 1),
+    se = FALSE,
+    colour = "black",
+    linewidth = 0.9
+  ) +
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    breaks = c(-20, 0, 20, 40)
+  ) +
+  labs(
+    x = "Trial",
+    y = "Mean velocity reduction (km/h)"
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    panel.spacing = grid::unit(0.7, "lines"),
+    aspect.ratio = 0.9,
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure4)
+
+# Export Figure 4
+
+ggsave(
+  filename = file.path(
+    output_dir,
+    "Figure_4_Individual_Mean_Reduction.png"
+  ),
+  plot = G_figure4,
+  width = 6.5,
+  height = 10,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+```{r}
+#| label: fig-encounter-duration-apa
+#| fig-width: 7
+#| fig-height: 9
+#| warning: false
+#| message: false
+
+D_figure5 <- D_approach %>%
+  filter(
+    Event_Code == "PEDESTRIAN_CROSSING",
+    is.finite(duration_s)
+  )
+
+D_figure5_smooth <- D_figure5 %>%
+  group_by(participant_id) %>%
+  filter(n_distinct(trial_order) >= 4) %>%
+  ungroup()
+
+G_figure5 <- ggplot(
+  D_figure5,
+  aes(
+    x = trial_order,
+    y = duration_s
+  )
+) +
+  geom_point(
+    colour = "grey50",
+    alpha = 0.45,
+    size = 1.4
+  ) +
+  geom_smooth(
+    data = D_figure5_smooth,
+    method = "loess",
+    formula = y ~ x,
+    span = 1,
+    method.args = list(degree = 1),
+    se = FALSE,
+    colour = "black",
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    breaks = c(0, 20, 40)
+  ) +
+  labs(
+    x = "Trial",
+    y = "Encounter duration (s)"
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    panel.spacing.x = grid::unit(0.8, "lines"),
+    panel.spacing.y = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure5)
+
+# Save Figure 5 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_5_Encounter_Duration.png"
+  ),
+  plot = G_figure5,
+  width = 7,
+  height = 9,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+## 3.4 Individual Behavioral Patterns
+
+```{r}
+D_behaviour <- D_approach %>%
+  left_join(
+    D_speed_regulation %>%
+      select(
+        participant_id,
+        hazard_id,
+        mean_speed_reduction_kmh
+      ),
+    by = c("participant_id", "hazard_id")
+  )
+```
+
+```{r}
+D_trends <- D_behaviour %>%
+  select(
+    participant_id,
+    Event_Code,
+    trial_order,
+    Approach = speed_visible_kmh,
+    Encounter = speed_encounter_kmh,
+    Net_change = speed_change_kmh,
+    Proportional_change = relative_speed_change,
+    Slowing_time = time_to_slow_s,
+    Relative_timing = relative_slowing,
+    Mean_deceleration = mean_deceleration,
+    Peak_deceleration = peak_deceleration,
+    Mean_reduction = mean_speed_reduction_kmh
+  ) %>%
+  pivot_longer(
+    cols = -c(participant_id, Event_Code, trial_order),
+    names_to = "Measurement",
+    values_to = "Value"
+  ) %>%
+  filter(is.finite(Value)) %>%
+  group_by(
+    participant_id,
+    Event_Code,
+    Measurement,
+    trial_order
+  ) %>%
+  summarise(
+    Value = median(Value),
+    .groups = "drop"
+  ) %>%
+  group_by(
+    participant_id,
+    Event_Code,
+    Measurement
+  ) %>%
+  summarise(
+    n_trials = n(),
+    slope = if (n() >= 4) {
+      cov(trial_order, Value) / var(trial_order)
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+```
+
+```{r}
+D_trends %>%
+  filter(Event_Code == "PEDESTRIAN_CROSSING") %>%
+  select(
+    Measurement,
+    participant_id,
+    slope
+  ) %>%
+  pivot_wider(
+    names_from = participant_id,
+    values_from = slope
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+D_trends %>%
+  filter(Measurement == "Mean_reduction") %>%
+  select(
+    Event_Code,
+    participant_id,
+    slope
+  ) %>%
+  pivot_wider(
+    names_from = participant_id,
+    values_from = slope
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+## 3.5 Timing of Velocity Reduction at Pedestrian Crossings
+
+```{r}
+#| fig-width: 10
+#| fig-height: 5
+
+D_pedestrian <- D_approach %>%
+  filter(Event_Code == "PEDESTRIAN_CROSSING")
+
+plot_trajectory(
+  D_pedestrian,
+  duration_s,
+  "Encounter duration (s)",
+  "Duration of pedestrian crossing encounters across trials"
+)
+```
+
+
+## 3.6 Magnitude of Velocity Reduction
+
+This measure compares velocity at first visibility with the minimum velocity during the encounter.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+
+D_magnitude <- D_approach %>%
+  mutate(
+    magnitude_reduction =
+      speed_visible_kmh - minimum_speed_kmh
+  )
+
+for (h in hazard_groups) {
+
+  G <- plot_trajectory(
+    D_magnitude %>%
+      filter(Event_Code %in% h),
+    magnitude_reduction,
+    "Magnitude of velocity reduction (km/h)",
+    "Magnitude of velocity reduction across trials"
+  )
+
+  print(G)
+}
+```
+
+## 3.7 Longitudinal Driving Fluency
+
+```{r}
+#| fig-width: 11
+#| fig-height: 9
+
+#General driving speed across trials
+
+ggplot(
+  D_trial_fluency,
+  aes(x = trial_order, y = mean_speed_kmh)
+) +
+  geom_point(size = 2) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    span = 1,
+    method.args = list(degree = 1),
+    se = FALSE
+  ) +
+  facet_wrap(~ participant_id, ncol = 3) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(1, 12)
+  ) +
+  labs(
+    x = "Trial",
+    y = "Mean driving speed (km/h)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 9
+
+#Longitudinal driving smoothness across trials
+ggplot(
+  D_trial_fluency,
+  aes(x = trial_order, y = rms_jerk)
+) +
+  geom_point(size = 2) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    span = 1,
+    method.args = list(degree = 1),
+    se = FALSE
+  ) +
+  facet_wrap(~ participant_id, ncol = 3) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(1, 12)
+  ) +
+  labs(
+    x = "Trial",
+    y = "RMS jerk (m/s³)"
+  ) +
+  theme_minimal()
+```
+
+# 4. Driving Error Analysis
+
+## 4.1 Data Preparation
+
+```{r}
+#| message: false
+D_errors_raw <- read_csv(
+  file.path(analysis_dir, "Driving_Error_Occurrences.csv")
+)
+# head(D_errors_raw)
+```
+
+```{r}
+D_trial_map <- course_map %>%
+  pivot_longer(
+    cols = T1:T4,
+    names_to = "Trial",
+    values_to = "CourseIDs",
+    names_prefix = "T"
+  ) %>%
+  mutate(
+    Trial = as.integer(Trial),
+    trial_order = (Session - 1) * 4 + Trial,
+    A = as.numeric(sub("/.*", "", CourseIDs)),
+    B = as.numeric(sub(".*/", "", CourseIDs))
+  ) %>%
+  select(-CourseIDs) %>%
+  pivot_longer(
+    cols = c(A, B),
+    names_to = "lesson_part",
+    values_to = "CourseID"
+  ) %>%
+  mutate(
+    SessionID = if_else(
+      lesson_part == "A",
+      lesson_a,
+      lesson_b
+    )
+  )
+
+# Assign experimental sessions, trials and lesson parts
+D_errors <- D_errors_raw %>%
+  rename(participant_id = Participant) %>%
+  inner_join(
+    D_trial_map,
+    by = c("participant_id", "CourseID", "SessionID")
+  )
+
+# Preserve records not included in the corrected mapping
+D_errors_unmatched <- D_errors_raw %>%
+  rename(participant_id = Participant) %>%
+  anti_join(
+    D_trial_map,
+    by = c("participant_id", "CourseID", "SessionID")
+  )
+
+# Check excluded records
+D_errors_unmatched %>%
+  count(participant_id, CourseID, SessionID)
+
+# Check number of trials per session
+D_errors %>%
+  group_by(participant_id, Session) %>%
+  summarise(
+    Trials = n_distinct(Trial),
+    Records = n(),
+    .groups = "drop"
+  ) %>%
+  knitr::kable()
+```
+
+## 4.2 Repeated Driving Tasks
+
+```{r}
+D_task_coverage <- D_errors %>%
+  distinct(participant_id, trial_order, DrivingTask) %>%
+  count(DrivingTask, name = "Trials_present") %>%
+  mutate(
+    Total_trials = nrow(
+      distinct(D_errors, participant_id, trial_order)
+    ),
+    Coverage = Trials_present / Total_trials
+  ) %>%
+  arrange(desc(Coverage))
+
+D_task_coverage %>%
+  mutate(
+    Task = DrivingTask %>%
+      str_remove("^TAKE_") %>%
+      str_remove_all("_GIVING_RIGHT_OF_WAY") %>%
+      str_replace_all("_", " ") %>%
+      str_to_sentence(),
+    Coverage = scales::percent(Coverage, accuracy = 0.1)
+  ) %>%
+  select(
+    Task,
+    Trials_present,
+    Total_trials,
+    Coverage
+  ) %>%
+  knitr::kable()
+```
+
+## 4.3 Repeated Driving Skills
+
+```{r}
+D_repeated_skills <- D_errors %>%
+  filter(
+    DrivingTask %in% c(
+      "TAKE_ONELANE_RIGHTOFWAY_ROUNDABOUT_TURNING_RIGHT",
+      "TAKE_SIGN_CONTROLLED_INTERSECTION_GIVING_RIGHT_OF_WAY_STRAIGHT_ON",
+      "TAKE_SIGN_CONTROLLED_INTERSECTION_GIVING_RIGHT_OF_WAY_TURNING_LEFT"
+    )
+  ) %>%
+  mutate(
+    Task = case_when(
+      DrivingTask ==
+        "TAKE_ONELANE_RIGHTOFWAY_ROUNDABOUT_TURNING_RIGHT" ~
+        "Roundabout",
+
+      DrivingTask ==
+        "TAKE_SIGN_CONTROLLED_INTERSECTION_GIVING_RIGHT_OF_WAY_STRAIGHT_ON" ~
+        "Intersection straight on",
+
+      DrivingTask ==
+        "TAKE_SIGN_CONTROLLED_INTERSECTION_GIVING_RIGHT_OF_WAY_TURNING_LEFT" ~
+        "Intersection left turn"
+    )
+  )
+
+D_repeated_skills %>%
+  count(Task, ReasonName) %>%
+  pivot_wider(
+    names_from = Task,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  knitr::kable()
+```
+
+# 5. Alternative Measurements of Hazard Awareness
+
+## 5.1 Exploration of Individual Velocity Profiles
+
+```{r}
+D_hazard_response <- D_speed_profiles %>%
+  filter(
+    Event_Code == "PEDESTRIAN_CROSSING",
+    is.finite(speed_kmh),
+    is.finite(time_from_visibility)
+  ) %>%
+  arrange(
+    participant_id,
+    trial_order,
+    hazard_id,
+    time_from_visibility
+  )
+```
+
+```{r}
+set.seed(123)
+
+D_selected <- D_hazard_response %>%
+  filter(
+    participant_id %in% plot_ids,
+    trial_order <= 8
+  ) %>%
+  distinct(
+    participant_id,
+    trial_order,
+    hazard_id
+  ) %>%
+  mutate(
+    session = if_else(trial_order <= 4, 1, 2)
+  ) %>%
+  group_by(participant_id, session) %>%
+  slice_sample(n = 3) %>%
+  ungroup()
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+
+D_hazard_response %>%
+  semi_join(
+    D_selected,
+    by = c(
+      "participant_id",
+      "trial_order",
+      "hazard_id"
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = time_from_visibility,
+      y = speed_kmh
+    )
+  ) +
+  geom_line() +
+  geom_point(size = 1.5) +
+  facet_wrap(
+    ~ participant_id + trial_order + hazard_id,
+    scales = "free_x",
+    ncol = 3
+  ) +
+  labs(
+    x = "Time since hazard visibility (s)",
+    y = "Velocity (km/h)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+#| label: fig-individual-velocity-profiles-apa
+#| fig-width: 6.5
+#| fig-height: 5.5
+#| warning: false
+#| message: false
+
+# Select examples of individual velocity profiles
+
+D_figure6_selected <- D_selected %>%
+  arrange(
+    participant_id,
+    trial_order,
+    hazard_id
+  ) %>%
+  slice(c(1, 2, 8, 18)) %>%
+  mutate(
+    panel = paste0(
+      LETTERS[row_number()],
+      ". ", participant_id,
+      " - Trial ", trial_order
+    )
+  )
+
+D_figure6 <- D_hazard_response %>%
+  inner_join(
+    D_figure6_selected %>%
+      select(
+        participant_id,
+        trial_order,
+        hazard_id,
+        panel
+      ),
+    by = c(
+      "participant_id",
+      "trial_order",
+      "hazard_id"
+    )
+  ) %>%
+  arrange(
+    panel,
+    time_from_visibility
+  )
+
+# Create Figure 6
+
+G_figure6 <- ggplot(
+  D_figure6,
+  aes(
+    x = time_from_visibility,
+    y = speed_kmh
+  )
+) +
+  geom_line(
+    colour = "black",
+    linewidth = 0.9
+  ) +
+  facet_wrap(
+    ~ panel,
+    ncol = 2,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    n.breaks = 5
+  ) +
+  scale_y_continuous(
+    n.breaks = 5
+  ) +
+  labs(
+    x = "Time since hazard visibility (s)",
+    y = "Velocity (km/h)"
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    panel.spacing = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure6)
+
+# Save Figure 6 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_6_Individual_Velocity_Profiles.png"
+  ),
+  plot = G_figure6,
+  width = 6.5,
+  height = 5.5,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+## 5.2 Analysis of Deceleration Patterns
+
+### 5.2.1 Velocity Derivative
+
+```{r}
+# Calculate the velocity derivative
+
+D_derivative <- D_hazard_response %>%
+  group_by(
+    participant_id,
+    trial_order,
+    hazard_id
+  ) %>%
+  arrange(time_from_visibility, .by_group = TRUE) %>%
+  mutate(
+    dt = time_from_visibility -
+      lag(time_from_visibility),
+
+    velocity_difference = speed_kmh -
+      lag(speed_kmh),
+
+    velocity_derivative = if_else(
+      dt > 0 & dt <= 0.25,
+      (velocity_difference / 3.6) / dt,
+      NA_real_
+    )
+  ) %>%
+  ungroup()
+```
+
+```{r}
+# Select different velocity response patterns
+
+# The private configuration selects the example encounters.
+
+D_derivative_selected <- D_derivative %>%
+  semi_join(
+    D_derivative_examples,
+    by = c("participant_id", "hazard_id")
+  )
+```
+
+```{r}
+#| fig-width: 13
+#| fig-height: 10
+
+D_derivative_selected %>%
+  select(
+    participant_id,
+    hazard_id,
+    encounter_progress,
+    speed_kmh,
+    velocity_derivative
+  ) %>%
+  pivot_longer(
+    cols = c(speed_kmh, velocity_derivative),
+    names_to = "measurement",
+    values_to = "value"
+  ) %>%
+  mutate(
+    measurement = recode(
+      measurement,
+      speed_kmh = "Velocity (km/h)",
+      velocity_derivative = "Derivative (m/s²)"
+    ),
+
+    measurement = factor(
+      measurement,
+      levels = c(
+        "Velocity (km/h)",
+        "Derivative (m/s²)"
+      )
+    ),
+
+    encounter = paste0(
+      participant_id, " | H", hazard_id
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = encounter_progress,
+      y = value
+    )
+  ) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "grey60"
+  ) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 0.6) +
+  facet_grid(
+    measurement ~ encounter,
+    scales = "free_y"
+  ) +
+  scale_x_continuous(
+    labels = scales::label_percent()
+  ) +
+  labs(
+    title = "Velocity Profiles and Their Derivatives",
+    x = "Progress through Hazard Encounter",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+```{r}
+#| label: fig-velocity-derivatives-apa
+#| fig-width: 6.5
+#| fig-height: 5.5
+#| warning: false
+#| message: false
+
+# Select the same encounters as Figure 6
+
+D_figure7 <- D_derivative %>%
+  inner_join(
+    D_figure6_selected %>%
+      select(
+        participant_id,
+        trial_order,
+        hazard_id,
+        panel
+      ),
+    by = c(
+      "participant_id",
+      "trial_order",
+      "hazard_id"
+    )
+  ) %>%
+  arrange(
+    panel,
+    encounter_progress
+  )
+
+# Create Figure 7
+
+G_figure7 <- ggplot(
+  D_figure7,
+  aes(
+    x = encounter_progress,
+    y = velocity_derivative
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "grey50",
+    linewidth = 0.4
+  ) +
+  geom_line(
+    colour = "black",
+    linewidth = 0.7,
+    na.rm = TRUE
+  ) +
+  facet_wrap(
+    ~ panel,
+    ncol = 2,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(0, 0.25, 0.5, 0.75, 1),
+    labels = scales::label_percent()
+  ) +
+  scale_y_continuous(
+    n.breaks = 5
+  ) +
+  labs(
+    x = "Progress through hazard encounter",
+    y = "Velocity derivative (m/s²)"
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    panel.spacing = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure7)
+
+# Save Figure 7 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_7_Velocity_Derivatives.png"
+  ),
+  plot = G_figure7,
+  width = 6.5,
+  height = 5.5,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+### 5.2.2 Delay of Response
+
+```{r}
+# Function to identify the beginning of sustained deceleration
+
+detect_delay <- function(
+    data,
+    threshold = 0.5,
+    n_intervals = 3L
+) {
+
+  data %>%
+    group_by(
+      participant_id,
+      trial_order,
+      hazard_id
+    ) %>%
+    arrange(time_from_visibility, .by_group = TRUE) %>%
+    mutate(
+      negative_derivative = coalesce(
+        velocity_derivative < -threshold &
+          lag(speed_kmh) > 0 &
+          speed_kmh >= 0,
+        FALSE
+      ),
+
+      sustained_negative = Reduce(
+        `&`,
+        lapply(
+          0:(n_intervals - 1L),
+          function(k) {
+            lead(
+              negative_derivative,
+              k,
+              default = FALSE
+            )
+          }
+        )
+      ),
+
+      interval_start_s = lag(time_from_visibility),
+
+      interval_start_progress = lag(encounter_progress)
+    ) %>%
+    summarise(
+      onset_sample = match(TRUE, sustained_negative),
+
+      delay_s = interval_start_s[onset_sample],
+
+      delay_relative =
+        interval_start_progress[onset_sample],
+
+      .groups = "drop"
+    ) %>%
+    mutate(
+      response_status = case_when(
+        is.na(onset_sample) ~ "No sustained deceleration",
+
+        onset_sample == 2 ~ "Already decelerating at start",
+
+        TRUE ~ "Onset detected"
+      )
+    )
+}
+```
+
+```{r}
+# Import the original calibration sample
+
+validation_dir <- file.path(
+  analysis_dir,
+  "Response_Validation"
+)
+
+D_validation_key <- read_csv(
+  file.path(
+    validation_dir,
+    "Validation_Key.csv"
+  ),
+  show_col_types = FALSE
+)
+
+stopifnot(
+  nrow(D_validation_key) == 100,
+  n_distinct(
+    D_validation_key$participant_id,
+    D_validation_key$hazard_id
+  ) == 100
+)
+```
+
+### 5.2.3 Preliminary Manual Calibration
+
+```{r}
+# Import the original calibration sample
+
+validation_dir <- file.path(
+  analysis_dir,
+  "Response_Validation"
+)
+
+D_validation_key <- read_csv(
+  file.path(
+    validation_dir,
+    "Validation_Key.csv"
+  ),
+  show_col_types = FALSE
+)
+
+stopifnot(
+  nrow(D_validation_key) == 100,
+  n_distinct(
+    D_validation_key$participant_id,
+    D_validation_key$hazard_id
+  ) == 100
+)
+```
+
+### 5.2.4 Sensitivity Analysis of Response Detection Criteria
+
+```{r}
+# Candidate response detection criteria
+
+D_rules <- tribble(
+  ~rule, ~threshold, ~n_intervals,
+  "A",   0.50,       3L,
+  "B",   0.50,       5L,
+  "C",   0.25,       3L,
+  "D",   0.25,       5L
+)
+
+# Apply each rule to all pedestrian crossing encounters
+
+D_sensitivity <- pmap_dfr(
+  D_rules,
+  function(rule, threshold, n_intervals) {
+
+    detect_delay(
+      D_derivative,
+      threshold = threshold,
+      n_intervals = n_intervals
+    ) %>%
+      mutate(
+        rule = .env$rule,
+        threshold = .env$threshold,
+        n_intervals = .env$n_intervals
+      )
+  }
+)
+```
+
+```{r}
+# Import completed manual annotations
+
+D_manual_completed <- read_csv(
+  file.path(
+    validation_dir,
+    "Manual_Validation.csv"
+  ),
+  show_col_types = FALSE
+) %>%
+  filter(
+    manual_status %in% c(
+      "ONSET", "ALREADY", "NONE", "UNCLEAR"
+    )
+  )
+
+stopifnot(
+  nrow(D_manual_completed) == 31,
+  n_distinct(D_manual_completed$review_id) == 31
+)
+
+# Identify the manually assessed encounters
+
+D_manual_reference <- D_manual_completed %>%
+  left_join(
+    D_validation_key %>%
+      select(
+        review_id,
+        participant_id,
+        trial_order,
+        hazard_id
+      ),
+    by = "review_id"
+  )
+```
+
+```{r}
+# Compare automatic detection with manual assessments
+
+D_sensitivity_validation <- D_sensitivity %>%
+  inner_join(
+    D_manual_reference,
+    by = c(
+      "participant_id",
+      "trial_order",
+      "hazard_id"
+    )
+  ) %>%
+  mutate(
+    automatic_status = case_when(
+      response_status == "Onset detected" ~ "ONSET",
+
+      response_status ==
+        "Already decelerating at start" ~ "ALREADY",
+
+      response_status ==
+        "No sustained deceleration" ~ "NONE"
+    ),
+
+    automatic_onset_pct = delay_relative * 100,
+
+    classification_agreement =
+      automatic_status == manual_status,
+
+    timing_error = if_else(
+      automatic_status == "ONSET" &
+        manual_status == "ONSET",
+
+      automatic_onset_pct - manual_onset_pct,
+
+      NA_real_
+    ),
+
+    absolute_timing_error = abs(timing_error),
+
+    assisted_coding = review_id %in% assisted_ids
+  )
+```
+
+```{r}
+# Compare the performance of the four detection rules
+
+D_sensitivity_summary <- bind_rows(
+
+  D_sensitivity_validation %>%
+    mutate(sample = "All annotations"),
+
+  D_sensitivity_validation %>%
+    filter(!assisted_coding) %>%
+    mutate(sample = "Independently coded")
+
+) %>%
+  filter(manual_status != "UNCLEAR") %>%
+  group_by(
+    sample,
+    rule,
+    threshold,
+    n_intervals
+  ) %>%
+  summarise(
+    encounters = n(),
+
+    agreement_pct = 100 * mean(
+      classification_agreement
+    ),
+
+    matched_onsets = sum(
+      is.finite(timing_error)
+    ),
+
+    mean_absolute_error = mean(
+      absolute_timing_error,
+      na.rm = TRUE
+    ),
+
+    median_absolute_error = median(
+      absolute_timing_error,
+      na.rm = TRUE
+    ),
+
+    timing_bias = mean(
+      timing_error,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  )
+
+D_sensitivity_summary %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+# Effect of detection criteria on data availability
+
+D_sensitivity %>%
+  count(
+    rule,
+    response_status,
+    name = "encounters"
+  ) %>%
+  group_by(rule) %>%
+  mutate(
+    percentage = 100 * encounters / sum(encounters)
+  ) %>%
+  ungroup() %>%
+  knitr::kable(digits = 2)
+```
+
+```{r}
+# Final selected detection criterion: Rule A
+
+D_delay_primary <- D_sensitivity %>%
+  filter(rule == "A") %>%
+  mutate(
+    delay_s_observed = if_else(
+      response_status == "Onset detected",
+      delay_s,
+      NA_real_
+    ),
+
+    delay_relative_observed = if_else(
+      response_status == "Onset detected",
+      delay_relative,
+      NA_real_
+    )
+  )
+
+stopifnot(
+  nrow(D_delay_primary) == 1095,
+  all(D_delay_primary$threshold == 0.5),
+  all(D_delay_primary$n_intervals == 3)
+)
+```
+
+### 5.2.5 **Visual Review of Automatic Classifications**
+
+```{r}
+# Prepare automatic classifications for visual review
+
+D_review <- D_delay_primary %>%
+  mutate(
+    session = (trial_order - 1) %/% 4 + 1,
+
+    review_id = paste0(
+      participant_id,
+      "_T", trial_order,
+      "_H", hazard_id
+    ),
+
+    automatic_status = case_when(
+      response_status == "Onset detected" ~ "ONSET",
+
+      response_status ==
+        "Already decelerating at start" ~ "ALREADY",
+
+      response_status ==
+        "No sustained deceleration" ~ "NONE"
+    ),
+
+    automatic_onset_pct = if_else(
+      automatic_status == "ONSET",
+      delay_relative * 100,
+      NA_real_
+    ),
+
+    encounter_label = paste0(
+      "S", session,
+      " | T", trial_order,
+      " | H", hazard_id,
+      "\n",
+      automatic_status,
+      if_else(
+        automatic_status == "ONSET",
+        paste0(
+          ": ",
+          round(automatic_onset_pct, 1),
+          "%"
+        ),
+        ""
+      )
+    )
+  ) %>%
+  arrange(
+    participant_id,
+    trial_order,
+    hazard_id
+  )
+
+stopifnot(
+  nrow(D_review) == 1095,
+  n_distinct(D_review$review_id) == 1095
+)
+```
+
+```{r}
+# Directory containing the manual corrections
+
+review_dir <- file.path(
+  analysis_dir,
+  "Automatic_Response_Review"
+)
+```
+
+### 5.2.6 Comparison of Automatic and Corrected Response Delay
+
+```{r}
+# Import final manual corrections
+
+D_corrections <- read_csv(
+  file.path(
+    review_dir,
+    "Response_Corrections_Verified_Full.csv"
+  ),
+  show_col_types = FALSE
+)
+# Combine automatic results and proposed corrections
+
+D_response_final <- D_review %>%
+  left_join(
+    D_corrections %>%
+      select(
+        review_id,
+        corrected_status,
+        corrected_onset_pct,
+        notes
+      ),
+    by = "review_id"
+  ) %>%
+  mutate(
+    manually_corrected = !is.na(corrected_status),
+
+    final_status = coalesce(
+      corrected_status,
+      automatic_status
+    ),
+
+    final_onset_pct = case_when(
+      final_status != "ONSET" ~ NA_real_,
+
+      manually_corrected ~ corrected_onset_pct,
+
+      TRUE ~ automatic_onset_pct
+    )
+  )
+
+stopifnot(
+  nrow(D_response_final) == 1095,
+  all(
+    is.finite(
+      D_response_final$final_onset_pct[
+        D_response_final$final_status == "ONSET"
+      ]
+    )
+  )
+)
+```
+
+```{r}
+# Compare original and corrected classifications
+
+D_response_final %>%
+  count(
+    automatic_status,
+    final_status
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = final_status,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  knitr::kable()
+```
+
+```{r}
+# Compare automatic and corrected response delay
+
+D_response_long <- bind_rows(
+
+  D_response_final %>%
+    transmute(
+      participant_id,
+      trial_order,
+      hazard_id,
+      method = "Automatic",
+      response_status = automatic_status,
+      response_delay = automatic_onset_pct
+    ),
+
+  D_response_final %>%
+    transmute(
+      participant_id,
+      trial_order,
+      hazard_id,
+      method = "Corrected (provisional)",
+      response_status = final_status,
+      response_delay = final_onset_pct
+    )
+
+)
+
+# Descriptive summary per participant and trial
+
+D_response_trial <- D_response_long %>%
+  group_by(
+    participant_id,
+    trial_order,
+    method
+  ) %>%
+  summarise(
+    encounters = n(),
+
+    available_onsets = sum(
+      !is.na(response_delay)
+    ),
+
+    already_decelerating = sum(
+      response_status == "ALREADY"
+    ),
+
+    median_response_delay = if (
+      any(!is.na(response_delay))
+    ) {
+      median(response_delay, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+
+ggplot(
+  D_response_trial,
+  aes(
+    x = trial_order,
+    y = median_response_delay,
+    colour = method,
+    group = method
+  )
+) +
+
+  geom_point(size = 2.5, alpha = 0.8) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3
+  ) +
+
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+
+  scale_y_continuous(
+    breaks = c(0, 25, 50, 75, 100),
+    limits = c(0, 100),
+    labels = function(x) paste0(x, "%")
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Automatic" = "grey50",
+      "Corrected (provisional)" = "steelblue"
+    )
+  ) +
+
+  labs(
+    title = "Development of Response Delay",
+    subtitle = "Automatic and provisionally corrected measurements",
+    x = "Trial",
+    y = "Median Relative Response Delay",
+    colour = "Measurement"
+  ) +
+
+  theme_minimal(base_size = 12) +
+
+  theme(
+    legend.position = "bottom",
+    panel.spacing = grid::unit(1.5, "lines"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(
+      size = 12,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 10),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+
+# Development of response classifications across trials
+
+D_response_classification <- D_response_final %>%
+  count(
+    participant_id,
+    trial_order,
+    final_status,
+    name = "encounters"
+  ) %>%
+  group_by(
+    participant_id,
+    trial_order
+  ) %>%
+  mutate(
+    proportion = encounters / sum(encounters)
+  ) %>%
+  ungroup()
+ggplot(
+  D_response_classification,
+  aes(
+    x = trial_order,
+    y = proportion,
+    fill = final_status
+  )
+) +
+
+  geom_col(width = 0.8) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3
+  ) +
+
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+
+  scale_y_continuous(
+    breaks = c(0, 0.25, 0.50, 0.75, 1),
+    labels = scales::label_percent()
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "ONSET" = "steelblue",
+      "ALREADY" = "grey60",
+      "NONE" = "darkorange"
+    )
+  ) +
+
+  labs(
+    title = "Development of Response Classifications",
+    subtitle = "Provisionally corrected measurements",
+    x = "Trial",
+    y = "Proportion of Encounters",
+    fill = "Response"
+  ) +
+
+  theme_minimal(base_size = 12) +
+
+  theme(
+    legend.position = "bottom",
+    panel.spacing = grid::unit(1.5, "lines"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(
+      size = 12,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 10),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+```{r}
+#| label: fig-response-classifications-apa
+#| fig-width: 7
+#| fig-height: 9
+#| warning: false
+#| message: false
+
+# Calculate response proportions per participant and trial
+
+D_figure8 <- D_response_final %>%
+  count(
+    participant_id,
+    trial_order,
+    final_status,
+    name = "encounters"
+  ) %>%
+  group_by(
+    participant_id,
+    trial_order
+  ) %>%
+  mutate(
+    proportion = encounters / sum(encounters)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    final_status = factor(
+      final_status,
+      levels = c("ALREADY", "NONE", "ONSET")
+    )
+  )
+
+# Create Figure 8
+
+G_figure8 <- ggplot(
+  D_figure8,
+  aes(
+    x = trial_order,
+    y = proportion,
+    fill = final_status
+  )
+) +
+  geom_col(width = 0.8) +
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    breaks = c(0, 0.5, 1),
+    labels = scales::label_percent(),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  scale_fill_manual(
+    values = c(
+      "ONSET" = "steelblue",
+      "ALREADY" = "grey60",
+      "NONE" = "darkorange"
+    ),
+    breaks = c("ONSET", "ALREADY", "NONE"),
+    labels = c(
+      "Onset identified",
+      "Already decelerating",
+      "No sustained deceleration"
+    )
+  ) +
+  labs(
+    x = "Trial",
+    y = "Proportion of encounters",
+    fill = NULL
+  ) +
+  guides(
+    fill = guide_legend(nrow = 2, byrow = TRUE)
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    legend.position = "bottom",
+    legend.text = element_text(size = 10),
+    panel.spacing.x = grid::unit(0.8, "lines"),
+    panel.spacing.y = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure8)
+
+# Save Figure 8 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_8_Response_Classifications.png"
+  ),
+  plot = G_figure8,
+  width = 7,
+  height = 9,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+```{r}
+#| label: fig-response-delay-comparison
+#| fig-width: 7
+#| fig-height: 9
+#| warning: false
+#| message: false
+
+# Create alternative response delay measurement
+
+D_delay_comparison <- D_response_final %>%
+  mutate(
+    original_delay = if_else(
+      final_status == "ONSET",
+      final_onset_pct,
+      NA_real_
+    ),
+    alternative_delay = case_when(
+      final_status == "ALREADY" ~ 0,
+      final_status == "ONSET" ~ final_onset_pct,
+      TRUE ~ NA_real_
+    )
+  )
+
+# Calculate trial medians for both measurements
+
+D_delay_comparison_trial <- D_delay_comparison %>%
+  pivot_longer(
+    cols = c(original_delay, alternative_delay),
+    names_to = "measurement",
+    values_to = "response_delay"
+  ) %>%
+  filter(is.finite(response_delay)) %>%
+  group_by(
+    participant_id,
+    trial_order,
+    measurement
+  ) %>%
+  summarise(
+    encounters = n(),
+    median_delay = median(response_delay),
+    .groups = "drop"
+  )
+
+# Compare both measurements
+
+G_delay_comparison <- ggplot(
+  D_delay_comparison_trial,
+  aes(
+    x = trial_order,
+    y = median_delay,
+    colour = measurement,
+    shape = measurement
+  )
+) +
+  geom_point(
+    size = 2,
+    alpha = 0.85
+  ) +
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    breaks = c(0, 25, 50, 75, 100),
+    limits = c(0, 100),
+    labels = function(x) paste0(x, "%")
+  ) +
+  scale_colour_manual(
+    values = c(
+      "original_delay" = "grey50",
+      "alternative_delay" = "steelblue"
+    ),
+    breaks = c(
+      "original_delay",
+      "alternative_delay"
+    ),
+    labels = c(
+      "Identified onsets only",
+      "Including already decelerating"
+    )
+  ) +
+  scale_shape_manual(
+    values = c(
+      "original_delay" = 1,
+      "alternative_delay" = 16
+    ),
+    breaks = c(
+      "original_delay",
+      "alternative_delay"
+    ),
+    labels = c(
+      "Identified onsets only",
+      "Including already decelerating"
+    )
+  ) +
+  labs(
+    x = "Trial",
+    y = "Median relative response delay",
+    colour = NULL,
+    shape = NULL
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    legend.position = "bottom",
+    legend.text = element_text(size = 10),
+    panel.spacing.x = grid::unit(0.8, "lines"),
+    panel.spacing.y = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_delay_comparison)
+
+# Verify the number of included encounters
+
+D_delay_comparison %>%
+  summarise(
+    original_encounters = sum(is.finite(original_delay)),
+    alternative_encounters = sum(is.finite(alternative_delay))
+  ) %>%
+  knitr::kable()
+
+# Save comparison figure locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Response_Delay_Comparison.png"
+  ),
+  plot = G_delay_comparison,
+  width = 7,
+  height = 9,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+```{r}
+#| label: fig-response-delay-initial
+#| fig-width: 7
+#| fig-height: 9
+#| warning: false
+#| message: false
+
+# Select the final response delay measurement
+
+D_figure9_final <- D_delay_comparison_trial %>%
+  filter(measurement == "alternative_delay")
+
+# Create final Figure 9
+
+G_figure9_final <- ggplot(
+  D_figure9_final,
+  aes(
+    x = trial_order,
+    y = median_delay
+  )
+) +
+  geom_point(
+    colour = "steelblue",
+    size = 2.2,
+    alpha = 0.9
+  ) +
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    breaks = c(0, 25, 50, 75, 100),
+    limits = c(0, 100),
+    labels = function(x) paste0(x, "%")
+  ) +
+  labs(
+    x = "Trial",
+    y = "Median relative response delay"
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    panel.spacing.x = grid::unit(0.8, "lines"),
+    panel.spacing.y = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure9_final)
+
+# Save final Figure 9 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_9_Initial_Response_Delay.png"
+  ),
+  plot = G_figure9_final,
+  width = 7,
+  height = 9,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+```{r}
+#| label: fig-final-response-delay-apa
+#| fig-width: 7
+#| fig-height: 9
+#| warning: false
+#| message: false
+
+# Select final response delay measurement
+
+D_figure9_final <- D_delay_comparison_trial %>%
+  filter(measurement == "alternative_delay")
+
+# Calculate participant-specific LOESS curves
+
+D_figure9_smooth <- D_figure9_final %>%
+  group_by(participant_id) %>%
+  filter(n_distinct(trial_order) >= 4) %>%
+  group_modify(~ {
+
+    model <- loess(
+      median_delay ~ trial_order,
+      data = .x,
+      span = 1,
+      degree = 1
+    )
+
+    new_data <- tibble(
+      trial_order = seq(
+        min(.x$trial_order),
+        max(.x$trial_order),
+        length.out = 100
+      )
+    )
+
+    new_data$predicted_delay <- predict(
+      model,
+      newdata = new_data
+    )
+
+    # Keep predictions within possible values
+
+    new_data$predicted_delay <- pmax(
+      0, pmin(100, new_data$predicted_delay)
+    )
+
+    new_data
+  }) %>%
+  ungroup()
+
+# Create Figure 9
+
+G_figure9_final <- ggplot(
+  D_figure9_final,
+  aes(
+    x = trial_order,
+    y = median_delay
+  )
+) +
+  geom_point(
+    colour = "grey50",
+    alpha = 0.65,
+    size = 2
+  ) +
+  geom_line(
+    data = D_figure9_smooth,
+    aes(y = predicted_delay),
+    colour = "black",
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3,
+    scales = "fixed"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    breaks = c(0, 20, 40, 60),
+    labels = function(x) paste0(x, "%")
+  ) +
+  coord_cartesian(
+    ylim = c(0, 60)
+  ) +
+  labs(
+    x = "Trial",
+    y = "Median relative response delay"
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    panel.spacing.x = grid::unit(0.8, "lines"),
+    panel.spacing.y = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure9_final)
+
+# Save final Figure 9 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_9_Final_Response_Delay.png"
+  ),
+  plot = G_figure9_final,
+  width = 7,
+  height = 9,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+### 5.2.7 Strongest Deceleration
+
+```{r}
+# Identify strongest observed deceleration
+
+D_peak <- D_derivative %>%
+  group_by(
+    participant_id,
+    trial_order,
+    hazard_id
+  ) %>%
+  arrange(
+    time_from_visibility,
+    .by_group = TRUE
+  ) %>%
+  mutate(
+    previous_speed = lag(speed_kmh),
+
+    dt = time_from_visibility -
+      lag(time_from_visibility),
+
+    midpoint_s =
+      (time_from_visibility +
+         lag(time_from_visibility)) / 2,
+
+    midpoint_relative =
+      (encounter_progress +
+         lag(encounter_progress)) / 2
+  ) %>%
+  filter(
+    is.finite(velocity_derivative),
+    dt > 0,
+    dt <= 0.25,
+    velocity_derivative < 0,
+    previous_speed > 0,
+    speed_kmh >= 0
+  ) %>%
+  slice_min(
+    order_by = velocity_derivative,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  summarise(
+    minimum_derivative = velocity_derivative,
+
+    strongest_deceleration =
+      -velocity_derivative,
+
+    time_of_peak_s = midpoint_s,
+
+    time_of_peak_relative =
+      midpoint_relative,
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Combine response delay and strongest deceleration
+
+D_deceleration_response <- D_response_final %>%
+  left_join(
+    D_peak,
+    by = c(
+      "participant_id",
+      "trial_order",
+      "hazard_id"
+    )
+  )
+
+stopifnot(
+  nrow(D_deceleration_response) == 1095
+)
+```
+
+```{r}
+# Verify strongest deceleration measurements
+
+D_deceleration_response %>%
+  group_by(final_status) %>%
+  summarise(
+    encounters = n(),
+
+    available_peak = sum(
+      is.finite(strongest_deceleration)
+    ),
+
+    missing_peak = sum(
+      !is.finite(strongest_deceleration)
+    ),
+
+    median_peak = median(
+      strongest_deceleration,
+      na.rm = TRUE
+    ),
+
+    maximum_peak = max(
+      strongest_deceleration,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+
+ggplot(
+  D_deceleration_response %>%
+    filter(
+      final_status %in% c("ONSET", "ALREADY"),
+      is.finite(strongest_deceleration)
+    ),
+
+  aes(
+    x = trial_order,
+    y = strongest_deceleration
+  )
+) +
+
+  geom_point(
+    alpha = 0.25,
+    size = 1.5,
+    colour = "grey40",
+    position = position_jitter(
+      width = 0.15,
+      height = 0,
+      seed = 123
+    )
+  ) +
+
+  stat_summary(
+    fun = median,
+    geom = "point",
+    size = 3,
+    colour = "steelblue"
+  ) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3
+  ) +
+
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+
+  labs(
+    title = "Development of Strongest Deceleration",
+    subtitle = "Individual encounters and trial medians",
+    x = "Trial",
+    y = expression(
+      "Strongest Deceleration (m/s"^2*")"
+    )
+  ) +
+
+  theme_minimal(base_size = 12) +
+
+  theme(
+    panel.spacing = grid::unit(1.5, "lines"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(
+      size = 12,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 10),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+### 5.2.8 Variability of Deceleration
+
+```{r}
+# Calculate variability during observed deceleration
+
+D_deceleration_variability <- D_derivative %>%
+  group_by(
+    participant_id,
+    trial_order,
+    hazard_id
+  ) %>%
+  arrange(
+    time_from_visibility,
+    .by_group = TRUE
+  ) %>%
+  mutate(
+    previous_speed = lag(speed_kmh),
+
+    dt = time_from_visibility -
+      lag(time_from_visibility)
+  ) %>%
+  filter(
+    is.finite(velocity_derivative),
+    dt > 0,
+    dt <= 0.25,
+    velocity_derivative < 0,
+    previous_speed > 0,
+    speed_kmh >= 0
+  ) %>%
+  summarise(
+    deceleration_intervals = n(),
+
+    variance_deceleration = if (n() >= 3) {
+      var(velocity_derivative)
+    } else {
+      NA_real_
+    },
+
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Combine the three slowdown indicators
+
+D_slowdown_indicators <- D_deceleration_response %>%
+  left_join(
+    D_deceleration_variability,
+    by = c(
+      "participant_id",
+      "trial_order",
+      "hazard_id"
+    )
+  )
+
+stopifnot(
+  nrow(D_slowdown_indicators) == 1095
+)
+```
+
+```{r}
+# Verify deceleration variability
+
+D_slowdown_indicators %>%
+  group_by(final_status) %>%
+  summarise(
+    encounters = n(),
+
+    available_variance = sum(
+      is.finite(variance_deceleration)
+    ),
+
+    missing_variance = sum(
+      !is.finite(variance_deceleration)
+    ),
+
+    median_variance = median(
+      variance_deceleration,
+      na.rm = TRUE
+    ),
+
+    maximum_variance = max(
+      variance_deceleration,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+
+ggplot(
+  D_slowdown_indicators %>%
+    filter(
+      final_status %in% c("ONSET", "ALREADY"),
+      is.finite(variance_deceleration)
+    ),
+
+  aes(
+    x = trial_order,
+    y = variance_deceleration
+  )
+) +
+
+  geom_point(
+    alpha = 0.25,
+    size = 1.5,
+    colour = "grey40",
+    position = position_jitter(
+      width = 0.15,
+      height = 0,
+      seed = 123
+    )
+  ) +
+
+  stat_summary(
+    fun = median,
+    geom = "point",
+    size = 3,
+    colour = "steelblue"
+  ) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3
+  ) +
+
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+
+  labs(
+    title = "Development of Deceleration Variability",
+    subtitle = "Individual encounters and trial medians",
+    x = "Trial",
+    y = expression(
+      "Variance of Deceleration (m"^2*"/s"^4*")"
+    )
+  ) +
+
+  theme_minimal(base_size = 12) +
+
+  theme(
+    panel.spacing = grid::unit(1.5, "lines"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(
+      size = 12,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 10),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+```{r}
+#| label: fig-deceleration-measurements-apa
+#| fig-width: 7
+#| fig-height: 5.5
+#| warning: false
+#| message: false
+
+# Calculate trial medians
+
+D_figure10 <- D_slowdown_indicators %>%
+  filter(
+    final_status %in% c("ONSET", "ALREADY")
+  ) %>%
+  group_by(
+    participant_id,
+    trial_order
+  ) %>%
+  summarise(
+    strongest = median(
+      strongest_deceleration,
+      na.rm = TRUE
+    ),
+    variance = median(
+      variance_deceleration,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = c(strongest, variance),
+    names_to = "measurement",
+    values_to = "value"
+  ) %>%
+  filter(is.finite(value)) %>%
+  mutate(
+    measurement = factor(
+      measurement,
+      levels = c("strongest", "variance"),
+      labels = c(
+        "A. Strongest deceleration (m/s²)",
+        "B. Deceleration variance (m²/s⁴)"
+      )
+    )
+  )
+
+# Select participants with at least four trials
+
+D_figure10_smooth <- D_figure10 %>%
+  group_by(participant_id, measurement) %>%
+  filter(n_distinct(trial_order) >= 4) %>%
+  ungroup()
+
+# Create combined figure
+
+G_figure10 <- ggplot(
+  D_figure10,
+  aes(
+    x = trial_order,
+    y = value,
+    colour = participant_id
+  )
+) +
+  geom_point(
+    alpha = 0.35,
+    size = 1.4
+  ) +
+  geom_smooth(
+    data = D_figure10_smooth,
+    method = "loess",
+    formula = y ~ x,
+    span = 1,
+    method.args = list(degree = 1),
+    se = FALSE,
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~ measurement,
+    ncol = 1,
+    scales = "free_y"
+  ) +
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+  scale_y_continuous(
+    n.breaks = 5
+  ) +
+  expand_limits(y = 0) +
+  labs(
+    x = "Trial",
+    y = "Median",
+    colour = NULL
+  ) +
+  guides(
+    colour = guide_legend(
+      nrow = 3,
+      byrow = TRUE,
+      override.aes = list(alpha = 1)
+    )
+  ) +
+  theme_classic(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.text = element_text(
+      colour = "black",
+      size = 10
+    ),
+    legend.position = "bottom",
+    legend.text = element_text(size = 9),
+    panel.spacing = grid::unit(1.2, "lines"),
+    panel.grid.major.y = element_line(
+      colour = "grey90",
+      linewidth = 0.3
+    )
+  )
+
+print(G_figure10)
+
+# Save Figure 10 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_10_Deceleration_Measurements.png"
+  ),
+  plot = G_figure10,
+  width = 7,
+  height = 5.5,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+### 5.2.9 Individual Participant Response Profiles
+
+```{r}
+
+# Summarise slowdown indicators per participant and trial
+
+median_available <- function(x) {
+  if (any(is.finite(x))) {
+    median(x[is.finite(x)])
+  } else {
+    NA_real_
+  }
+}
+
+D_individual_profiles <- D_slowdown_indicators %>%
+  mutate(
+    alternative_delay = case_when(
+      final_status == "ALREADY" ~ 0,
+      final_status == "ONSET" ~ final_onset_pct,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  group_by(
+    participant_id,
+    trial_order
+  ) %>%
+  summarise(
+    encounters = n(),
+
+    clear_responses = sum(
+      final_status %in% c("ONSET", "ALREADY")
+    ),
+
+    available_onsets = sum(
+      final_status == "ONSET" &
+        is.finite(final_onset_pct)
+    ),
+
+    proportion_response =
+      clear_responses / encounters,
+
+    proportion_already = mean(
+      final_status == "ALREADY"
+    ),
+
+    response_delay = median_available(
+      alternative_delay
+    ),
+
+    peak_deceleration = median_available(
+      strongest_deceleration[
+        final_status %in% c("ONSET", "ALREADY")
+      ]
+    ),
+
+    deceleration_variance = median_available(
+      variance_deceleration[
+        final_status %in% c("ONSET", "ALREADY")
+      ]
+    ),
+
+    .groups = "drop"
+  )
+
+# Keep the original proportions for the questionnaire analysis.
+stopifnot(!anyDuplicated(D_individual_profiles[c("participant_id", "trial_order")]))
+saveRDS(
+  D_individual_profiles,
+  file.path(output_dir, "Driving_Performance.rds")
+)
+```
+
+```{r}
+# Prepare individual response profiles
+
+D_profiles_long <- D_individual_profiles %>%
+  mutate(
+    proportion_response = proportion_response * 100
+  ) %>%
+  pivot_longer(
+    cols = c(
+      response_delay,
+      peak_deceleration,
+      deceleration_variance,
+      proportion_response
+    ),
+    names_to = "indicator",
+    values_to = "value"
+  ) %>%
+  mutate(
+    indicator = factor(
+      indicator,
+
+      levels = c(
+        "response_delay",
+        "peak_deceleration",
+        "deceleration_variance",
+        "proportion_response"
+      ),
+
+      labels = c(
+        "Response Delay (%)",
+        "Strongest Deceleration (m/s²)",
+        "Deceleration Variance (m^2/s^4)",
+        "Clear Slowdown Responses (%)"
+      )
+    )
+  )
+```
+
+```{r}
+# Establish common scales across participants
+
+D_profile_limits <- D_profiles_long %>%
+  group_by(indicator) %>%
+  summarise(
+    upper_limit = if (
+      first(indicator) %in% c(
+        "Response Delay (%)",
+        "Clear Slowdown Responses (%)"
+      )
+    ) {
+      100
+    } else {
+      max(c(0, value[is.finite(value)]))
+    },
+    .groups = "drop"
+  )
+
+# Function to display individual participant profiles
+
+plot_participant_profile <- function(participant) {
+
+  ggplot(
+    D_profiles_long %>%
+      filter(participant_id == participant),
+
+    aes(
+      x = trial_order,
+      y = value
+    )
+  ) +
+
+    geom_blank(
+      data = D_profile_limits,
+      aes(x = 1, y = upper_limit),
+      inherit.aes = FALSE
+    ) +
+
+    geom_point(
+      size = 3,
+      colour = "steelblue"
+    ) +
+
+    facet_wrap(
+      ~ indicator,
+      ncol = 2,
+      scales = "free_y"
+    ) +
+
+    scale_x_continuous(
+      breaks = 1:12,
+      limits = c(0.5, 12.5)
+    ) +
+
+    expand_limits(y = 0) +
+
+    labs(
+      title = paste(
+        "Individual Response Profile:",
+        participant
+      ),
+      subtitle = "Provisionally corrected classifications",
+      x = "Trial",
+      y = NULL
+    ) +
+
+    theme_minimal(base_size = 12) +
+
+    theme(
+      panel.spacing = grid::unit(2, "lines"),
+      panel.grid.minor = element_blank(),
+      strip.text = element_text(
+        face = "bold",
+        size = 11
+      ),
+      plot.title = element_text(
+        face = "bold"
+      )
+    )
+}
+```
+
+```{r}
+# Export individual participant profiles
+
+profile_path <- file.path(
+  output_dir,
+  "Individual_Response_Profiles.pdf"
+)
+
+pdf(
+  profile_path,
+  width = 10,
+  height = 7,
+  onefile = TRUE
+)
+
+tryCatch({
+
+  for (p in sort(unique(
+    D_profiles_long$participant_id
+  ))) {
+
+    print(plot_participant_profile(p))
+
+  }
+
+}, finally = dev.off())
+```
+
+### 5.2.10 Measurement Quality Checks
+
+```{r}
+# Add contextual information to the slowdown indicators
+
+D_quality <- D_slowdown_indicators %>%
+  left_join(
+    D_approach %>%
+      select(
+        participant_id,
+        hazard_id,
+        initial_velocity = speed_visible_kmh,
+        collision_flag = collision_recorded
+      ),
+    by = c("participant_id", "hazard_id")
+  )
+
+stopifnot(
+  nrow(D_quality) == 1095
+)
+```
+
+```{r}
+# Inspect extreme deceleration measurements
+
+D_quality %>%
+  arrange(desc(strongest_deceleration)) %>%
+  select(
+    participant_id,
+    trial_order,
+    hazard_id,
+    final_status,
+    initial_velocity,
+    strongest_deceleration,
+    variance_deceleration,
+    collision_flag
+  ) %>%
+  head(15) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+# Investigate the influence of collisions
+
+D_quality %>%
+  filter(
+    final_status %in% c("ONSET", "ALREADY")
+  ) %>%
+  group_by(collision_flag) %>%
+  summarise(
+    encounters = n(),
+
+    median_initial_velocity =
+      median_available(initial_velocity),
+
+    median_peak =
+      median_available(strongest_deceleration),
+
+    maximum_peak =
+      max(strongest_deceleration, na.rm = TRUE),
+
+    median_variance =
+      median_available(variance_deceleration),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+# Examine whether recorded collisions affect trial medians
+
+D_collision_sensitivity <- D_quality %>%
+  filter(
+    final_status %in% c("ONSET", "ALREADY")
+  ) %>%
+  group_by(
+    participant_id,
+    trial_order
+  ) %>%
+  summarise(
+    encounters = n(),
+
+    collisions = sum(
+      collision_flag %in% TRUE
+    ),
+
+    peak_all = median_available(
+      strongest_deceleration
+    ),
+
+    peak_without_collision = median_available(
+      strongest_deceleration[
+        collision_flag %in% FALSE
+      ]
+    ),
+
+    variance_all = median_available(
+      variance_deceleration
+    ),
+
+    variance_without_collision = median_available(
+      variance_deceleration[
+        collision_flag %in% FALSE
+      ]
+    ),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    peak_difference =
+      peak_without_collision - peak_all,
+
+    variance_difference =
+      variance_without_collision - variance_all
+  )
+
+D_collision_sensitivity %>%
+  filter(collisions > 0) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+
+# Development of initial velocity across trials
+
+ggplot(
+  D_quality %>%
+    filter(
+      final_status %in% c("ONSET", "ALREADY"),
+      collision_flag %in% FALSE,
+      is.finite(initial_velocity)
+    ),
+
+  aes(
+    x = trial_order,
+    y = initial_velocity
+  )
+) +
+
+  geom_point(
+    alpha = 0.25,
+    size = 1.5,
+    colour = "grey40",
+    position = position_jitter(
+      width = 0.15,
+      height = 0,
+      seed = 123
+    )
+  ) +
+
+  stat_summary(
+    fun = median,
+    geom = "point",
+    size = 3,
+    colour = "steelblue"
+  ) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 3
+  ) +
+
+  scale_x_continuous(
+    breaks = c(1, 4, 8, 12),
+    limits = c(0.5, 12.5)
+  ) +
+
+  labs(
+    title = "Development of Initial Velocity",
+    subtitle = "Individual encounters and trial medians",
+    x = "Trial",
+    y = "Initial Velocity (km/h)"
+  ) +
+
+  theme_minimal(base_size = 12) +
+
+  theme(
+    panel.spacing = grid::unit(1.5, "lines"),
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(
+      size = 12,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 10),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+### 5.2.11 Comparison of Individual Response Characteristics
+
+```{r}
+
+
+#| label: fig-final-radar-profiles
+#| fig-width: 7
+#| fig-height: 7
+#| warning: false
+#| message: false
+
+# Summarise individual response characteristics
+
+D_radar <- D_individual_profiles %>%
+  group_by(participant_id) %>%
+  summarise(
+    trials = n(),
+    encounters = sum(encounters),
+    response_delay = median_available(response_delay),
+    peak_deceleration = median_available(peak_deceleration),
+    deceleration_variance = median_available(deceleration_variance),
+    proportion_response = 100 * mean(proportion_response),
+    .groups = "drop"
+  )
+
+# Establish common axis scales
+
+delay_limit <- max(
+  10,
+  ceiling(max(D_radar$response_delay, na.rm = TRUE) / 10) * 10
+)
+
+peak_limit <- max(
+  1,
+  ceiling(max(D_radar$peak_deceleration, na.rm = TRUE))
+)
+
+variance_limit <- max(
+  1,
+  ceiling(max(D_radar$deceleration_variance, na.rm = TRUE))
+)
+
+# Define radar axes
+
+D_radar_axes <- tibble(
+  indicator = c(
+    "response_delay",
+    "peak_deceleration",
+    "deceleration_variance",
+    "proportion_response"
+  ),
+
+  upper_limit = c(
+    delay_limit,
+    peak_limit,
+    variance_limit,
+    100
+  ),
+
+  axis_order = 1:4,
+
+  angle = pi / 2 -
+    (axis_order - 1) * pi / 2
+)
+
+# Prepare participant values
+
+D_radar_long <- D_radar %>%
+  pivot_longer(
+    cols = c(
+      response_delay,
+      peak_deceleration,
+      deceleration_variance,
+      proportion_response
+    ),
+    names_to = "indicator",
+    values_to = "value"
+  ) %>%
+  left_join(
+    D_radar_axes,
+    by = "indicator"
+  ) %>%
+  mutate(
+    scaled_value = value / upper_limit,
+
+    x = scaled_value * cos(angle),
+    y = scaled_value * sin(angle),
+
+    value_label = case_when(
+      indicator %in% c(
+        "response_delay",
+        "proportion_response"
+      ) ~ sprintf("%.1f%%", value),
+
+      TRUE ~ sprintf("%.2f", value)
+    ),
+
+    label_x = 1.12 * cos(angle),
+    label_y = 1.20 * sin(angle),
+
+    label_hjust = case_when(
+      axis_order == 2 ~ 0,
+      axis_order == 4 ~ 1,
+      TRUE ~ 0.5
+    )
+  ) %>%
+  arrange(
+    participant_id,
+    axis_order
+  )
+
+# Prepare common radar grid
+
+D_radar_grid <- tidyr::crossing(
+  ring = c(0.25, 0.50, 0.75, 1),
+  D_radar_axes
+) %>%
+  mutate(
+    x = ring * cos(angle),
+    y = ring * sin(angle)
+  ) %>%
+  arrange(
+    ring,
+    axis_order
+  )
+
+# Create combined radar figure
+
+G_figure11 <- ggplot() +
+
+  geom_polygon(
+    data = D_radar_grid,
+    aes(
+      x = x,
+      y = y,
+      group = ring
+    ),
+    fill = NA,
+    colour = "grey80",
+    linewidth = 0.3
+  ) +
+
+  geom_segment(
+    data = D_radar_axes,
+    aes(
+      x = 0,
+      y = 0,
+      xend = cos(angle),
+      yend = sin(angle)
+    ),
+    colour = "grey80",
+    linewidth = 0.3
+  ) +
+
+  geom_polygon(
+    data = D_radar_long,
+    aes(
+      x = x,
+      y = y,
+      group = participant_id
+    ),
+    fill = "steelblue",
+    colour = "steelblue",
+    alpha = 0.20,
+    linewidth = 0.7
+  ) +
+
+  geom_point(
+    data = D_radar_long,
+    aes(
+      x = x,
+      y = y
+    ),
+    colour = "steelblue",
+    size = 1.5
+  ) +
+
+  geom_text(
+    data = D_radar_long,
+    aes(
+      x = label_x,
+      y = label_y,
+      label = value_label,
+      hjust = label_hjust
+    ),
+    size = 3.1,
+    colour = "black"
+  ) +
+
+  facet_wrap(
+    ~ participant_id,
+    ncol = 4
+  ) +
+
+  coord_equal(
+    xlim = c(-1.85, 1.85),
+    ylim = c(-1.40, 1.40),
+    clip = "off"
+  ) +
+
+  labs(
+    subtitle = paste0(
+      "↑ Response delay (%)     ",
+      "→ Strongest deceleration (m/s²)\n",
+      "↓ Deceleration variance (m²/s⁴)     ",
+      "← Sustained deceleration (%)"
+    )
+  ) +
+
+  theme_void(
+    base_size = 11,
+    base_family = "sans"
+  ) +
+
+  theme(
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+
+    plot.subtitle = element_text(
+      family = "sans",
+      size = 10,
+      hjust = 0.5,
+      lineheight = 1.2,
+      margin = margin(b = 10)
+    ),
+
+    panel.spacing = grid::unit(
+      0.5, "lines"
+    ),
+
+    plot.margin = margin(
+      5, 5, 5, 5
+    )
+  )
+
+print(G_figure11)
+
+# Verify common axis ranges
+
+D_radar_axes %>%
+  select(
+    indicator,
+    upper_limit
+  ) %>%
+  print()
+
+# Save Figure 11 locally
+
+ggsave(
+  filename = file.path(
+    output_dir, "Figure_11_Radar_Profiles.png"
+  ),
+  plot = G_figure11,
+  width = 7,
+  height = 7,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+
+```
+
+### 5.2.12 Evaluation of Detection Criteria Following Visual Review
+
+```{r}
+# Prepare the manually reviewed reference
+
+D_reference <- D_response_final %>%
+  transmute(
+    review_id,
+    reference_status = final_status,
+    reference_onset_pct = final_onset_pct,
+    correction_recorded = manually_corrected
+  )
+
+D_reference %>%
+  count(reference_status) %>%
+  knitr::kable()
+```
+
+```{r}
+# Compare the four detection criteria
+
+D_rule_comparison <- D_sensitivity %>%
+  mutate(
+    review_id = paste0(
+      participant_id,
+      "_T", trial_order,
+      "_H", hazard_id
+    ),
+
+    detected_status = case_when(
+      response_status == "Onset detected" ~ "ONSET",
+
+      response_status ==
+        "Already decelerating at start" ~ "ALREADY",
+
+      response_status ==
+        "No sustained deceleration" ~ "NONE"
+    ),
+
+    detected_onset_pct = if_else(
+      detected_status == "ONSET",
+      delay_relative * 100,
+      NA_real_
+    )
+  ) %>%
+  inner_join(
+    D_reference %>%
+      select(
+        review_id,
+        reference_status,
+        reference_onset_pct,
+        correction_recorded
+      ),
+    by = "review_id"
+  ) %>%
+  mutate(
+    classification_agreement =
+      detected_status == reference_status,
+
+    timing_error = if_else(
+      detected_status == "ONSET" &
+        reference_status == "ONSET",
+
+      detected_onset_pct - reference_onset_pct,
+
+      NA_real_
+    ),
+
+    absolute_timing_error = abs(timing_error)
+  )
+
+stopifnot(
+  nrow(D_rule_comparison) == 1095 * 4
+)
+
+# Summarise agreement with researcher-reviewed results
+
+D_rule_comparison %>%
+  group_by(
+    rule,
+    threshold,
+    n_intervals
+  ) %>%
+  summarise(
+    encounters = n(),
+
+    agreement_pct = 100 * mean(
+      classification_agreement
+    ),
+
+    matched_onsets = sum(
+      is.finite(timing_error)
+    ),
+
+    mean_absolute_error = mean(
+      absolute_timing_error,
+      na.rm = TRUE
+    ),
+
+    median_absolute_error = median(
+      absolute_timing_error,
+      na.rm = TRUE
+    ),
+
+    timing_bias = mean(
+      timing_error,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  knitr::kable(digits = 3)
+```
